@@ -7,7 +7,15 @@ from vllm.triton_utils import tl, triton
 
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 
-from .cache_pages import PAGE_BYTES, PAGE_TOKENS, POOL_START, RAW_START, TOKEN_BYTES
+from .cache_pages import (
+    INDEX_PAGE_BYTES,
+    PAGE_BYTES,
+    PAGE_TOKENS,
+    POOL_START,
+    RAW_START,
+    TOKEN_BYTES,
+    raw_rows_per_page,
+)
 
 _WORD_BYTES = torch.int32.itemsize
 _LATENT_WORDS = 512 // _WORD_BYTES
@@ -41,6 +49,7 @@ def _write_c8_rows(
     C8_END: tl.constexpr,
     INDEX_END: tl.constexpr,
     POSITIONS_END: tl.constexpr,
+    RAW_ROWS: tl.constexpr,
     LAYOUT_PAGE_BYTES: tl.constexpr = PAGE_BYTES,
     LAYOUT_PAGE_TOKENS: tl.constexpr = PAGE_TOKENS,
     LAYOUT_POOL_START: tl.constexpr = POOL_START,
@@ -54,6 +63,14 @@ def _write_c8_rows(
     row = token[:, None]
     live = valid[:, None]
     lane = word[None, :]
+
+    raw_live = live
+    if HAS_INDEXER and RAW_ROWS < LAYOUT_PAGE_TOKENS:
+        # An unpadded run is ordered by token within its allocated page.
+        # During prefill, only the last writer to a ring slot retains raw keys.
+        later = tl.load(slots + token + RAW_ROWS, token + RAW_ROWS < tokens, -1).to(tl.int64)
+        superseded = (later == slot + RAW_ROWS) & (slot % LAYOUT_PAGE_TOKENS < LAYOUT_PAGE_TOKENS - RAW_ROWS)
+        raw_live = live & (~superseded[:, None])
 
     bits = tl.load(latent + row * LATENT_WORDS + lane, live & (lane < LATENT_WORDS), 0)
     bits |= tl.load(
@@ -69,30 +86,32 @@ def _write_c8_rows(
     if HAS_INDEXER:
         bits |= tl.load(
             keys + row * (INDEX_END - C8_END) + lane - C8_END,
-            live & (lane >= C8_END) & (lane < INDEX_END),
+            raw_live & (lane >= C8_END) & (lane < INDEX_END),
             0,
         )
         position_lane = lane - INDEX_END
         bits |= tl.load(
             positions + row * POSITION_TOKEN_STRIDE + position_lane // 2 * position_axis_stride + position_lane % 2,
-            live & (lane >= INDEX_END) & (lane < POSITIONS_END),
+            raw_live & (lane >= INDEX_END) & (lane < POSITIONS_END),
             0,
         )
     if ROW_WIDTH == LAYOUT_PAGE_BYTES // 4:
         start = (slot // LAYOUT_PAGE_TOKENS * ROW_WIDTH)[:, None]
         token_in_page = (slot % LAYOUT_PAGE_TOKENS)[:, None]
         raw_words = POSITIONS_END - C8_END
-        pool_words = LAYOUT_TOKEN_BYTES // 4 - POSITIONS_END
-        address = tl.where(
-            lane < C8_END,
-            token_in_page * C8_END + lane,
-            tl.where(
-                lane < POSITIONS_END,
-                LAYOUT_RAW_START // 4 + token_in_page * raw_words + lane - C8_END,
-                LAYOUT_POOL_START // 4 + token_in_page * pool_words + lane - POSITIONS_END,
-            ),
-        )
-        tl.store(cache + start + address, bits, live & (lane < LAYOUT_TOKEN_BYTES // 4))
+        c8_address = token_in_page * C8_END + lane
+        raw_address = LAYOUT_RAW_START // 4 + token_in_page % RAW_ROWS * raw_words + lane - C8_END
+        if RAW_ROWS < LAYOUT_PAGE_TOKENS:
+            address = tl.where(lane < C8_END, c8_address, raw_address)
+            writable = live & (lane < C8_END)
+            if HAS_INDEXER:
+                writable |= raw_live & (lane >= C8_END) & (lane < POSITIONS_END)
+        else:
+            pool_words = LAYOUT_TOKEN_BYTES // 4 - POSITIONS_END
+            pool_address = LAYOUT_POOL_START // 4 + token_in_page * pool_words + lane - POSITIONS_END
+            address = tl.where(lane < C8_END, c8_address, tl.where(lane < POSITIONS_END, raw_address, pool_address))
+            writable = live & (lane < LAYOUT_TOKEN_BYTES // 4)
+        tl.store(cache + start + address, bits, writable)
     else:
         tl.store(cache + slot[:, None] * ROW_WIDTH + lane, bits, live & (lane < ROW_WIDTH))
 
@@ -100,7 +119,9 @@ def _write_c8_rows(
 def write_c8_rows(cache, slots, latent, rope, scales, keys=None, positions=None):
     """Pack the quantizer outputs and token metadata directly into unique cache slots."""
     tokens = slots.numel()
-    row_width = cache.shape[-1] // _WORD_BYTES
+    cache_width = cache.shape[-1]
+    native_page = cache_width in INDEX_PAGE_BYTES
+    row_width = cache_width // _WORD_BYTES
     rows = _PREFILL_ROWS if tokens >= _PREFILL_THRESHOLD else _DECODE_ROWS
     has_indexer = keys is not None
     if has_indexer:
@@ -129,11 +150,13 @@ def write_c8_rows(cache, slots, latent, rope, scales, keys=None, positions=None)
         has_indexer,
         row_width,
         rows,
-        triton.next_power_of_2(TOKEN_BYTES // _WORD_BYTES if cache.shape[-1] == PAGE_BYTES else row_width),
+        triton.next_power_of_2(TOKEN_BYTES // _WORD_BYTES if native_page else row_width),
         _LATENT_WORDS,
         _ROPE_END,
         _C8_END,
         _INDEX_END,
         _POSITIONS_END,
+        raw_rows_per_page(cache_width),
+        LAYOUT_PAGE_BYTES=cache_width if native_page else PAGE_BYTES,
         num_warps=1,
     )

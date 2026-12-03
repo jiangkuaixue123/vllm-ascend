@@ -9,7 +9,7 @@ from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ops.triton.sparse_index_remap import _sort
 
-from .cache_pages import PAGE_BYTES, PAGE_TOKENS, POOL_RATIO, POOL_START
+from .cache_pages import PAGE_TOKENS, POOL_RATIO, pooled_page_offset
 from .index_pool_cache import pool_key_addresses
 
 _QUERIES = 6
@@ -280,13 +280,13 @@ def _copy_pool_pages(
     keys,
     PAGE_ELEMENTS: tl.constexpr,
     TILE: tl.constexpr,
-    LAYOUT_PAGE_BYTES: tl.constexpr = PAGE_BYTES,
-    LAYOUT_POOL_START: tl.constexpr = POOL_START,
+    PAGE_BYTES: tl.constexpr,
+    POOL_START: tl.constexpr,
 ):
     page = tl.program_id(0)
     lane = tl.program_id(1) * TILE + tl.arange(0, TILE)
     physical = tl.load(table + page).to(tl.int64)
-    values = tl.load(cache + physical * (LAYOUT_PAGE_BYTES // 2) + LAYOUT_POOL_START // 2 + lane)
+    values = tl.load(cache + physical * (PAGE_BYTES // 2) + POOL_START // 2 + lane)
     tl.store(keys + page * PAGE_ELEMENTS + lane, values)
 
 
@@ -363,7 +363,14 @@ def select_native_page_pool(
         keys = torch.empty((page_count * groups_per_page, head_dim), device=query.device, dtype=torch.bfloat16)
         page_elements = groups_per_page * head_dim
         _copy_pool_pages[(page_count, page_elements // _SCORE_COPY_TILE)](
-            cache.view(torch.bfloat16), pages, keys, page_elements, _SCORE_COPY_TILE, num_warps=1
+            cache.view(torch.bfloat16),
+            pages,
+            keys,
+            page_elements,
+            _SCORE_COPY_TILE,
+            cache.shape[-1],
+            pooled_page_offset(cache.shape[-1]),
+            num_warps=1,
         )
     else:
         keys = resident.read(cache, pages, *updated)
@@ -507,7 +514,7 @@ def select_lightning_paged_pool(
     options, metadata = plan
     # The BF16 key plane is contiguous within each native page. The
     # operator consumes its existing outer stride without repacking the cache.
-    keys = cache.view(torch.bfloat16)[:, POOL_START // torch.bfloat16.itemsize :]
+    keys = cache.view(torch.bfloat16)[:, pooled_page_offset(cache.shape[-1]) // torch.bfloat16.itemsize :]
     keys = keys.view(-1, PAGE_TOKENS // ratio, 1, head_dim)
     indices, values = lightning_indexer(
         query.to(torch.bfloat16).view(requests, queries, heads, head_dim),

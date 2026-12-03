@@ -6,7 +6,7 @@ import torch
 from torch import nn
 from vllm.triton_utils import tl, triton
 
-from .cache_pages import PAGE_BYTES, PAGE_TOKENS, POOL_RATIO, POOL_START
+from .cache_pages import PAGE_TOKENS, POOL_RATIO, pooled_page_offset
 
 
 @triton.jit
@@ -106,6 +106,7 @@ class ResidentPool(nn.Module):
 
     def read(self, cache, pages, first, end):
         groups = PAGE_TOKENS // POOL_RATIO
+        page_bytes = cache.shape[-1]
         _refresh[(triton.cdiv(pages.numel(), _REFRESH_PAGES),)](
             cache.view(self.keys.dtype),
             pages,
@@ -117,8 +118,8 @@ class ResidentPool(nn.Module):
             groups,
             groups * self.keys.shape[-1],
             _REFRESH_PAGES,
-            PAGE_BYTES // 2,
-            POOL_START // 2,
+            page_bytes // 2,
+            pooled_page_offset(page_bytes) // 2,
             num_warps=1,
         )
         return self.keys
@@ -126,6 +127,7 @@ class ResidentPool(nn.Module):
     def read_batch(self, cache, table, visible, destinations, budget):
         """Refresh the owning request using every physical page updated by this batch."""
         count = self.physical.numel()
+        page_bytes = cache.shape[-1]
         _refresh_batch_pages[(triton.cdiv(count, _BATCH_REFRESH_PAGES),)](
             cache.view(self.keys.dtype),
             table,
@@ -142,8 +144,8 @@ class ResidentPool(nn.Module):
             self.keys.shape[-1],
             destinations.numel(),
             _BATCH_REFRESH_PAGES,
-            PAGE_BYTES // 2,
-            POOL_START // 2,
+            page_bytes // 2,
+            pooled_page_offset(page_bytes) // 2,
             num_warps=1,
         )
         return self.keys

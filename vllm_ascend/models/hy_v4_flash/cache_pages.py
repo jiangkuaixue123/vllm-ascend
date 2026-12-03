@@ -19,9 +19,24 @@ TOKEN_BYTES = C8_ROW_BYTES + RAW_ROW_BYTES + POOL_KEY_BYTES // POOL_RATIO
 _ROW_ALIGNMENT = C8_ROW_BYTES // math.gcd(PAGE_TOKENS, C8_ROW_BYTES)
 ALLOCATED_ROW_BYTES = (TOKEN_BYTES + _ROW_ALIGNMENT - 1) // _ROW_ALIGNMENT * _ROW_ALIGNMENT
 PAGE_BYTES = PAGE_TOKENS * ALLOCATED_ROW_BYTES
+# A six-token verification can touch three previous rows of a pool group.
+# Reserve room for those rows and for up to five rejected draft positions.
+COMPACT_RAW_ROWS = 16
+_COMPACT_TOKEN_BYTES = C8_ROW_BYTES + COMPACT_RAW_ROWS * RAW_ROW_BYTES // PAGE_TOKENS + POOL_KEY_BYTES // POOL_RATIO
+COMPACT_ROW_BYTES = (_COMPACT_TOKEN_BYTES + _ROW_ALIGNMENT - 1) // _ROW_ALIGNMENT * _ROW_ALIGNMENT
+COMPACT_PAGE_BYTES = PAGE_TOKENS * COMPACT_ROW_BYTES
+INDEX_PAGE_BYTES = (PAGE_BYTES, COMPACT_PAGE_BYTES)
 C8_ROWS_PER_PAGE = PAGE_BYTES // C8_ROW_BYTES
 RAW_START = PAGE_TOKENS * C8_ROW_BYTES
 POOL_START = PAGE_BYTES - PAGE_TOKENS // POOL_RATIO * POOL_KEY_BYTES
+
+
+def pooled_page_offset(page_bytes: int) -> int:
+    return page_bytes - PAGE_TOKENS // POOL_RATIO * POOL_KEY_BYTES
+
+
+def raw_rows_per_page(page_bytes: int) -> int:
+    return COMPACT_RAW_ROWS if page_bytes == COMPACT_PAGE_BYTES else PAGE_TOKENS
 
 
 @triton.jit
@@ -32,9 +47,10 @@ def c8_byte_offset(
     WIDTH: tl.constexpr,
     LAYOUT_PAGE_BYTES: tl.constexpr = PAGE_BYTES,
     LAYOUT_C8_ROW_BYTES: tl.constexpr = C8_ROW_BYTES,
+    COMPACT_LAYOUT_PAGE_BYTES: tl.constexpr = COMPACT_PAGE_BYTES,
 ):
-    if WIDTH == LAYOUT_PAGE_BYTES:
-        return page * LAYOUT_PAGE_BYTES + (token % PAGE_SIZE) * LAYOUT_C8_ROW_BYTES
+    if WIDTH == LAYOUT_PAGE_BYTES or WIDTH == COMPACT_LAYOUT_PAGE_BYTES:  # noqa: SIM109
+        return page * WIDTH + (token % PAGE_SIZE) * LAYOUT_C8_ROW_BYTES
     return (page * PAGE_SIZE + token % PAGE_SIZE) * WIDTH
 
 
@@ -46,6 +62,7 @@ def _gather_raw(
     COUNT: tl.constexpr,
     WORDS: tl.constexpr,
     TILE: tl.constexpr,
+    RAW_ROWS: tl.constexpr,
     LAYOUT_PAGE_TOKENS: tl.constexpr = PAGE_TOKENS,
     LAYOUT_PAGE_BYTES: tl.constexpr = PAGE_BYTES,
     LAYOUT_RAW_START: tl.constexpr = RAW_START,
@@ -53,11 +70,7 @@ def _gather_raw(
     row = tl.program_id(0) * TILE + tl.arange(0, TILE)
     slot = tl.load(slots + row, row < COUNT, 0).to(tl.int64)
     word = tl.arange(0, triton.next_power_of_2(WORDS))
-    start = (
-        slot // LAYOUT_PAGE_TOKENS * (LAYOUT_PAGE_BYTES // 4)
-        + LAYOUT_RAW_START // 4
-        + slot % LAYOUT_PAGE_TOKENS * WORDS
-    )
+    start = slot // LAYOUT_PAGE_TOKENS * (LAYOUT_PAGE_BYTES // 4) + LAYOUT_RAW_START // 4 + slot % RAW_ROWS * WORDS
     mask = (row[:, None] < COUNT) & (word[None, :] < WORDS)
     data = tl.load(cache + start[:, None] + word[None, :], mask, 0)
     tl.store(result + row[:, None] * WORDS + word[None, :], data, mask)
@@ -65,8 +78,9 @@ def _gather_raw(
 
 def gather_page_field(pages, blocks, positions, columns):
     within = positions % PAGE_TOKENS
+    page_bytes = pages.shape[-1]
     if columns.start in (0, None) and columns.stop == C8_ROW_BYTES:
-        rows = blocks.long() * C8_ROWS_PER_PAGE + within
+        rows = blocks.long() * (page_bytes // C8_ROW_BYTES) + within
         selected = pages.view(-1, C8_ROW_BYTES).index_select(0, rows.flatten())
         return selected.view(*positions.shape, C8_ROW_BYTES)
     assert (columns.start, columns.stop) == (C8_ROW_BYTES, C8_ROW_BYTES + RAW_ROW_BYTES)
@@ -81,6 +95,8 @@ def gather_page_field(pages, blocks, positions, columns):
             slots.numel(),
             RAW_ROW_BYTES // torch.int32.itemsize,
             tile,
+            raw_rows_per_page(page_bytes),
+            LAYOUT_PAGE_BYTES=page_bytes,
             num_warps=1,
         )
     return result
@@ -103,7 +119,7 @@ def _physical_indices(
     tl.store(indices + i, tl.where(pos >= 0, slot, -1), i < COUNT)
 
 
-def physical_c8_indices(table, selected):
+def physical_c8_indices(table, selected, *, physical_rows=C8_ROWS_PER_PAGE):
     indices = torch.empty_like(selected, dtype=torch.int32, memory_format=torch.contiguous_format)
     tile = 256
     _physical_indices[(triton.cdiv(indices.numel(), tile),)](
@@ -112,6 +128,7 @@ def physical_c8_indices(table, selected):
         indices,
         indices.numel(),
         tile,
+        LAYOUT_C8_ROWS_PER_PAGE=physical_rows,
         num_warps=1,
     )
     return indices

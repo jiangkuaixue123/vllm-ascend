@@ -49,7 +49,8 @@ from .c8_read import gather_c8_qk, gather_c8_rows, gather_c8_window_operands
 from .c8_write import write_c8_rows
 from .cache_pages import (
     ALLOCATED_ROW_BYTES,
-    PAGE_BYTES,
+    COMPACT_ROW_BYTES,
+    INDEX_PAGE_BYTES,
     PAGE_TOKENS,
     POOL_RATIO,
     TOKEN_BYTES,
@@ -108,6 +109,9 @@ MAX_FUSED_INDEXPOOL_ROWS = 8192
 MAX_FUSED_OUTPUT_GATE_ELEMENTS = 96 * 2048
 # Equal-width CANN shapes verified on 950DT at TP8.
 BATCH_VERIFY_MAX_QUERIES = 6
+# The compact page retains the preceding partial IndexPool group even if the
+# previous six-query verification wrote five draft tokens that were rejected.
+MAX_COMPACT_INDEX_DRAFT_TOKENS = BATCH_VERIFY_MAX_QUERIES - 1
 BATCH_VERIFY_SWA_SHAPE = (8, 512)
 TP1_VERIFY_SWA_SHAPE = (64, 512)
 BATCH_VERIFY_GRAPH_SWA_SHAPES = (BATCH_VERIFY_SWA_SHAPE, TP1_VERIFY_SWA_SHAPE)
@@ -120,13 +124,15 @@ NATIVE_SPARSE_VERIFY_HEADS = (4, 32)
 PAGED_POOL_DECODE_SHAPE = (6, 16, 4, 511)
 # Bound the single-vector last-writer comparison used for potentially shared pages.
 MAX_BATCHED_POOL_UPDATES = 32
+# The A5 TP1 native paths support six-query batches through 32 requests per rank.
+MAX_NATIVE_TP1_REQUESTS = 32
 # Store three int64 MRoPE coordinates in the BF16 sidecar by bit reinterpretation.
 POSITION_LANES = 3 * torch.int64.itemsize // torch.bfloat16.itemsize
 
 
-def _map_native_recall(table, rows):
+def _map_native_recall(table, rows, *, physical_rows):
     selected = rows[0].unsqueeze(0) if len(rows) == 1 else torch.stack(rows)
-    return compact_physical_c8_indices(table, selected)
+    return compact_physical_c8_indices(table, selected, physical_rows=physical_rows)
 
 
 def _head_bmm(tokens: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -150,6 +156,7 @@ class FlashAttentionMetadata:
     precise_decode_reqs: tuple[bool, ...] = ()
     decode_seq_lens: torch.Tensor | None = None
     prefill_reqs: tuple[bool, ...] = ()
+    eager_decode_seq_lens: torch.Tensor | None = None
 
 
 def get_flash_attention_metadata() -> FlashAttentionMetadata | None:
@@ -166,6 +173,16 @@ class FlashMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetadata]):
         self.precise_decode = vllm_config.additional_config.get(
             "hy4flash_precise_decode", vllm_config.speculative_config is not None
         )
+        transfer = vllm_config.kv_transfer_config
+        speculative = vllm_config.speculative_config
+        self.native_eager_decode = (
+            self.precise_decode
+            and transfer is not None
+            and transfer.kv_role == "kv_consumer"
+            and vllm_config.parallel_config.tensor_parallel_size == 1
+            and speculative is not None
+            and speculative.num_speculative_tokens == BATCH_VERIFY_MAX_QUERIES - 1
+        )
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         meta = common_attn_metadata
@@ -173,6 +190,15 @@ class FlashMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetadata]):
         is_prefilling = getattr(meta, "is_prefilling", None)
         prefill_reqs = tuple(is_prefilling[: meta.num_reqs].tolist()) if is_prefilling is not None else ()
         precise_decode_reqs = tuple(not prefill for prefill in prefill_reqs) if self.precise_decode else ()
+        eager_decode_seq_lens = None
+        if (
+            self.native_eager_decode
+            and 0 < meta.num_reqs <= MAX_NATIVE_TP1_REQUESTS
+            and precise_decode_reqs
+            and all(precise_decode_reqs)
+            and query_starts == tuple(range(0, query_starts[-1] + 1, BATCH_VERIFY_MAX_QUERIES))
+        ):
+            eager_decode_seq_lens = meta.seq_lens[: meta.num_reqs]
         return FlashAttentionMetadata(
             query_starts,
             tuple(meta.seq_lens_cpu[: meta.num_reqs].tolist()),
@@ -180,6 +206,7 @@ class FlashMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetadata]):
             meta.slot_mapping,
             precise_decode_reqs,
             prefill_reqs=prefill_reqs,
+            eager_decode_seq_lens=eager_decode_seq_lens,
         )
 
     def build_for_cudagraph_capture(self, common_attn_metadata):
@@ -234,11 +261,13 @@ class FlashIndexPool(nn.Module):
         fuse_fp8_encoding=False,
         fuse_rotary=False,
         compact_updates=False,
+        fuse_pool_reduction=False,
     ):
         super().__init__()
         self.fuse_fp8_encoding = fuse_fp8_encoding
         self.fuse_rotary = fuse_rotary
         self.compact_updates = compact_updates
+        self.fuse_pool_reduction = fuse_pool_reduction
         self.register_buffer("pool_projection", None, persistent=False)
         self.register_buffer("_rotary_inverse", None, persistent=False)
         self.register_buffer("_scale_transitions", None, persistent=False)
@@ -527,9 +556,18 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             and ratio == POOL_RATIO
             and self.cache_width == TOKEN_BYTES
         )
+        speculative = vllm_config.speculative_config
+        draft_tokens = (speculative.num_speculative_tokens or 0) if speculative is not None else 0
+        self.compact_index_raw = (
+            self.page_planes
+            and draft_tokens <= MAX_COMPACT_INDEX_DRAFT_TOKENS
+            and vllm_config.additional_config.get("hy4flash_compact_index_raw", False)
+        )
         if self.page_planes:
-            self.cache_width = ALLOCATED_ROW_BYTES
+            self.cache_width = COMPACT_ROW_BYTES if self.compact_index_raw else ALLOCATED_ROW_BYTES
             logger.info_once("HYV4 Flash requests 64-token KV pages for native IndexPool storage.")
+        if self.compact_index_raw:
+            logger.info_once("HYV4 Flash uses compact C8 pages with a raw IndexPool ring.")
         self.kv_cache = torch.empty(0)
         self.topk_snapshot = None
         if not reuse_target:
@@ -606,6 +644,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
                 f"{prefix}.indexer",
                 compact_updates=use_a5_c8
                 and vllm_config.additional_config.get("hy4flash_compact_index_updates", False),
+                fuse_pool_reduction=self.lightning_indexpool,
                 fuse_rotary=use_a5_c8
                 and vllm_config.additional_config.get("hy4flash_fuse_indexpool_rotate_encode", False),
                 fuse_fp8_encoding=use_a5_c8 and vllm_config.additional_config.get("hy4flash_fuse_indexpool_fp8", True),
@@ -636,7 +675,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         return FlashIndexPageBackend if self.page_planes else FlashAttentionBackend
 
     def cache_rows(self):
-        return self.kv_cache.view(-1, PAGE_BYTES if self.page_planes else self.cache_width)
+        return self.kv_cache.view(-1, PAGE_TOKENS * self.cache_width if self.page_planes else self.cache_width)
 
     def get_kv_cache_spec(self, vllm_config):
         page = dict(
@@ -914,12 +953,49 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         if full_graph:
             self._forward_decode_graph(meta, cache, block_size, hidden, q_c, positions, query, wv, out)
             return
+        eager_seq_lens = meta.eager_decode_seq_lens
+        if eager_seq_lens is not None and self._supports_native_eager(meta, cache, positions, query):
+            self._forward_decode_graph(
+                meta, cache, block_size, hidden, q_c, positions, query, wv, out, eager_seq_lens=eager_seq_lens
+            )
+            logger.info_once("HYV4 Flash uses native C8 attention for uniform eager TP1 decode.")
+            return
 
         if self.resident_pool is not None:
             self.resident_pool.invalidate()
-        if keys is not None and self.incremental_index_pool:
+        if keys is not None and self.incremental_index_pool and not self.compact_index_raw:
             self._update_index_pool(cache, block_size, meta, keys, positions)
         self._attend_eager(meta, cache, block_size, hidden, q_c, positions, query, wv, out)
+
+    def _supports_native_eager(self, meta, cache, positions, query):
+        if (
+            not self.page_planes
+            or cache.device.type != "npu"
+            or cache.dtype != torch.uint8
+            or cache.shape[-1] not in INDEX_PAGE_BYTES
+            or meta.block_table.stride(-1) != 1
+            or query.dtype != torch.bfloat16
+            or query.shape[-1] != C8_QUERY_DIM
+        ):
+            return False
+        if self.indexer is None:
+            return (
+                self.native_window_c8_verify
+                and self.topk_snapshot is None
+                and (self.local_heads, min(self.window, self.max_model_len)) == TP1_VERIFY_SWA_SHAPE
+            )
+        return (
+            self.lightning_indexpool
+            and self.native_sparse_c8_verify
+            and self.batch_verify_attention
+            and self.incremental_index_pool
+            and self.indexer.pool_projection is not None
+            and (BATCH_VERIFY_MAX_QUERIES, self.indexer.num_heads, self.indexer.ratio, self.indexer.budget)
+            == PAGED_POOL_DECODE_SHAPE
+            and self.local_heads == NATIVE_SPARSE_VERIFY_HEADS[1]
+            and self.max_model_len > (self.indexer.budget + 1) * self.indexer.ratio
+            and positions.ndim in (1, 2)
+        )
 
     def _write_cache_rows(self, cache, meta, hidden, kv_c, k_pe, positions, num_tokens, *, full_graph, packed_kv=None):
         slots = meta.slot_mapping[:num_tokens]
@@ -928,6 +1004,10 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             if self.indexer is not None
             else None
         )
+        if not full_graph and keys is not None and self.compact_index_raw:
+            # Pool the previous partial group before a long chunk can replace
+            # its raw rows. The compact writer leaves the pooled plane intact.
+            self._update_index_pool(cache, PAGE_TOKENS, meta, keys, positions)
         if (
             self.fuse_c8_write
             and cache.device.type == "npu"
@@ -1148,14 +1228,17 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
                 out[lo:hi].copy_(_head_bmm(context, wv).reshape_as(out[lo:hi]))
         logger.info_once("HYV4 Flash uses the native C8 sparse attention operator for prefill.")
 
-    def _forward_decode_graph(self, meta, cache, block_size, hidden, q_c, positions, query, wv, out):
-        seq_lens = meta.decode_seq_lens
+    def _forward_decode_graph(
+        self, meta, cache, block_size, hidden, q_c, positions, query, wv, out, *, eager_seq_lens=None
+    ):
+        native_eager = eager_seq_lens is not None
+        seq_lens = eager_seq_lens if native_eager else meta.decode_seq_lens
         num_tokens = query.shape[0]
         num_queries = num_tokens // seq_lens.shape[0]
         layout = None
         if self.share_verify_layout:
             logger.info_once("HYV4 Flash shares each request's decode positions across target layers.")
-            layout = VerificationLayout.for_forward(get_forward_context(), meta, num_queries)
+            layout = VerificationLayout.for_forward(get_forward_context(), meta, num_queries, seq_lens=seq_lens)
             seq_lens, live, logical = layout.seq_lens, layout.live, layout.logical
         else:
             seq_lens, live, logical = decode_positions(seq_lens, meta.slot_mapping[:num_tokens], num_queries)
@@ -1171,7 +1254,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             and query.shape[-1] == C8_QUERY_DIM
             and cache.device.type == "npu"
             and block_size == PAGE_TOKENS
-            and cache.shape[-1] == PAGE_BYTES
+            and cache.shape[-1] in INDEX_PAGE_BYTES
             and meta.block_table.stride(-1) == 1
         ):
             candidates = (
@@ -1179,7 +1262,9 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
                 if layout is not None
                 else window_candidates(logical.flatten(), window).view(*logical.shape, window)
             )
-            physical, counts = compact_physical_c8_indices(meta.block_table, candidates)
+            physical, counts = compact_physical_c8_indices(
+                meta.block_table, candidates, physical_rows=cache.shape[-1] // C8_ROW_BYTES
+            )
             context = attend_packed_c8(
                 query,
                 cache.view(-1, C8_ROW_BYTES),
@@ -1246,7 +1331,8 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
 
         score_groups = self.indexer is not None and self.max_model_len > (self.indexer.budget + 1) * self.indexer.ratio
         reused_rows, published_rows = None, None
-        if score_groups and self.paired_recall is not None:
+        # Ordinary eager attention scores each layer's recall independently.
+        if score_groups and self.paired_recall is not None and not native_eager:
             reused_rows, published_rows = recall_rows_for_forward(
                 get_forward_context(),
                 meta,
@@ -1300,6 +1386,10 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
                 block_size, self.max_model_len // self.indexer.ratio, self.indexer.ratio, self.indexer.budget
             )
         )
+        update_groups = seq_lens.shape[0] * ((num_queries + POOL_RATIO - 1) // POOL_RATIO)
+        max_pool_updates = MAX_BATCHED_POOL_UPDATES
+        if getattr(self, "lightning_indexpool", False) and num_queries == BATCH_VERIFY_MAX_QUERIES:
+            max_pool_updates = MAX_NATIVE_TP1_REQUESTS * ((BATCH_VERIFY_MAX_QUERIES + POOL_RATIO - 1) // POOL_RATIO)
         compact_refresh = (
             getattr(self.indexer, "pool_projection", None) is not None
             and self.incremental_index_pool
@@ -1307,11 +1397,11 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             and cache.device.type == "npu"
             and cache.dtype == torch.uint8
             and block_size == PAGE_TOKENS
-            and cache.shape[-1] == PAGE_BYTES
+            and cache.shape[-1] in INDEX_PAGE_BYTES
             and meta.block_table.stride(-1) == 1
             and positions.ndim in (1, 2)
             and 0 < num_queries <= BATCH_VERIFY_MAX_QUERIES
-            and seq_lens.shape[0] * ((num_queries + POOL_RATIO - 1) // POOL_RATIO) <= MAX_BATCHED_POOL_UPDATES
+            and update_groups <= max_pool_updates
         )
         if compact_refresh:
             slots = (
@@ -1320,10 +1410,17 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
                 else plan_pool_refresh(seq_lens, meta.block_table, num_queries)
             )
             refresh_pool_keys(self.indexer, cache, slots, positions.ndim)
+            if update_groups > MAX_BATCHED_POOL_UPDATES:
+                logger.info_once("HYV4 Flash batches native TP1 IndexPool refresh for more than 32 groups.")
             logger.info_once("HYV4 Flash refreshes request-local native IndexPool keys together across decode batches.")
         assigned_rows = None
         refreshed_pool = False
-        if paged_pool_geometry and compact_refresh and self.batch_indexpool_scores and seq_lens.shape[0] > 1:
+        if (
+            paged_pool_geometry
+            and compact_refresh
+            and self.batch_indexpool_scores
+            and (seq_lens.shape[0] > 1 or native_eager)
+        ):
             if query_stream is not None:
                 consumer = torch.npu.current_stream()
                 consumer.wait_stream(query_stream)
@@ -1369,7 +1466,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             and self.page_planes
             and seq_lens.shape[0] > 1
             and self.request_recall_group is not None
-            and cache.shape[-1] == PAGE_BYTES
+            and cache.shape[-1] in INDEX_PAGE_BYTES
             and supports_sharded_recall(
                 block_size, self.max_model_len // self.indexer.ratio, self.indexer.ratio, self.indexer.budget
             )
@@ -1421,7 +1518,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             and (self.indexer.budget + 1) * self.indexer.ratio == BATCH_VERIFY_SPARSE_SHAPE[1]
             and (score_groups or self.max_model_len == BATCH_VERIFY_SPARSE_SHAPE[1])
             and block_size == PAGE_TOKENS
-            and cache.shape[-1] == PAGE_BYTES
+            and cache.shape[-1] in INDEX_PAGE_BYTES
             and meta.block_table.stride(-1) == 1
         ):
             native_rows = []
@@ -1556,11 +1653,12 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             self._attend_decoded(q, selected, rows, wv, out[start:stop], split_pv=split_pv, scores=scores)
         if native_rows is not None:
             shared = reused_rows if reused_rows is not None else published_rows
+            map_recall = partial(_map_native_recall, physical_rows=cache.shape[-1] // C8_ROW_BYTES)
             if isinstance(shared, SharedRecallRows):
-                physical, counts = shared.physical_for(meta.block_table, _map_native_recall)
+                physical, counts = shared.physical_for(meta.block_table, map_recall)
                 logger.info_once("HYV4 Flash keys paired sparse addresses by their rank-local block table.")
             else:
-                physical, counts = _map_native_recall(meta.block_table, native_rows)
+                physical, counts = map_recall(meta.block_table, native_rows)
             context = attend_packed_c8(
                 query,
                 cache.view(-1, C8_ROW_BYTES),
@@ -1580,8 +1678,8 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             out[:num_tokens].masked_fill_(~live.reshape(-1, 1), 0)
 
     def _attend_sparse_verify_c8(self, query, cache, table, block_size, selected, visible):
-        if cache.shape[-1] == PAGE_BYTES:
-            candidates = physical_c8_indices(table, selected)
+        if cache.shape[-1] in INDEX_PAGE_BYTES:
+            candidates = physical_c8_indices(table, selected, physical_rows=cache.shape[-1] // C8_ROW_BYTES)
             context = attend_packed_c8(
                 query, cache.view(-1, C8_ROW_BYTES), candidates, self.learnable_sink_param, self.scale
             )
@@ -1758,7 +1856,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             blocks = block_table.index_select(0, pages.flatten()).view_as(positions)
         else:
             blocks = block_table.gather(1, pages)
-        if cache.shape[-1] == PAGE_BYTES:
+        if cache.shape[-1] in INDEX_PAGE_BYTES:
             return gather_page_field(cache, blocks, positions, columns)
         slots = blocks.long() * block_size + positions % block_size
         rows = cache.index_select(0, slots.flatten())[:, columns].contiguous()

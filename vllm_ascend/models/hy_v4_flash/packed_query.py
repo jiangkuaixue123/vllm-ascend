@@ -10,6 +10,8 @@ from vllm.logger import logger
 from vllm.triton_utils import tl, triton
 
 ACL_FORMAT_ND = 2
+PACKED_QUERY_HEAD_TILE = 4
+MIN_TILED_QUERY_ROWS = 24
 
 
 def kv_b_weight_views(projection, heads, nope_dim, value_dim, latent_dim):
@@ -67,9 +69,10 @@ def _pack_rotary_query(
     HEIGHT: tl.constexpr,
     WIDTH: tl.constexpr,
     CACHE_ROWS: tl.constexpr,
+    HEAD_TILE: tl.constexpr,
 ):
     token = tl.program_id(0)
-    head = tl.program_id(1)
+    first_head = tl.program_id(1) * HEAD_TILE
     pair = tl.arange(0, ROPE // 2)
     column = tl.arange(0, ROPE)
     # Interleaved temporal, height and width frequencies follow the upstream M-RoPE layout.
@@ -83,20 +86,24 @@ def _pack_rotary_query(
     position = tl.where(position < 0, position + CACHE_ROWS, position)
     cosine = tl.load(cache + position * ROPE + pair)
     sine = tl.load(cache + position * ROPE + ROPE // 2 + pair)
-    if head == HEADS:
-        rotary = tl.load(key_rope + token * KEY_ROW + column)
-    else:
-        rotary = tl.load(query_rope + token * QUERY_ROW + head * QUERY_HEAD + column)
-    even, odd = tl.split(tl.reshape(rotary, (ROPE // 2, 2)))
-    rotated = tl.interleave(even * cosine - odd * sine, odd * cosine + even * sine)
-    if head == HEADS:
-        tl.store(key + token * ROPE + column, rotated)
-    else:
+    if (HEAD_TILE == 1 and first_head == HEADS) or (HEAD_TILE > 1 and first_head == 0):
+        key_lanes = tl.load(key_rope + token * KEY_ROW + column)
+        key_even, key_odd = tl.split(tl.reshape(key_lanes, (ROPE // 2, 2)))
+        key_rotated = tl.interleave(key_even * cosine - key_odd * sine, key_odd * cosine + key_even * sine)
+        tl.store(key + token * ROPE + column, key_rotated)
+    if first_head < HEADS:
+        head = first_head + tl.arange(0, HEAD_TILE)
+        query_lanes = tl.load(query_rope + token * QUERY_ROW + head[:, None] * QUERY_HEAD + column[None, :])
+        query_even, query_odd = tl.split(tl.reshape(query_lanes, (HEAD_TILE, ROPE // 2, 2)))
+        query_rotated = tl.interleave(
+            query_even * cosine[None, :] - query_odd * sine[None, :],
+            query_odd * cosine[None, :] + query_even * sine[None, :],
+        )
         destination = (token * HEADS + head) * (LATENT_DIM + ROPE)
-        tl.store(query + destination + LATENT_DIM + column, rotated)
+        tl.store(query + destination[:, None] + LATENT_DIM + column[None, :], query_rotated)
         lane = tl.arange(0, LATENT_DIM)
-        value = tl.load(latent + token * LATENT_ROW + head * LATENT_HEAD + lane * LATENT_COL)
-        tl.store(query + destination + lane, value)
+        value = tl.load(latent + token * LATENT_ROW + head[:, None] * LATENT_HEAD + lane[None, :] * LATENT_COL)
+        tl.store(query + destination[:, None] + lane[None, :], value)
 
 
 def pack_rotary_query(query_rope, key_rope, latent, positions, cache, sections):
@@ -105,7 +112,12 @@ def pack_rotary_query(query_rope, key_rope, latent, positions, cache, sections):
     latent_dim = latent.shape[-1]
     query = latent.new_empty((tokens, heads, latent_dim + rope))
     key = key_rope.new_empty((tokens, rope))
-    _pack_rotary_query[(tokens, heads + 1)](
+    tiled = tokens >= MIN_TILED_QUERY_ROWS and heads in (32, 64) and (latent_dim, rope) == (512, 64)
+    head_tile = PACKED_QUERY_HEAD_TILE if tiled else 1
+    groups = heads // head_tile if tiled else heads + 1
+    if tiled:
+        logger.info_once("HYV4 Flash packs four rotary query heads together for batched Decode.")
+    _pack_rotary_query[(tokens, groups)](
         query_rope,
         key_rope,
         latent,
@@ -123,6 +135,7 @@ def pack_rotary_query(query_rope, key_rope, latent, positions, cache, sections):
         sections[1],
         sections[2],
         cache.shape[0],
+        head_tile,
         num_warps=1,
     )
     return query, key

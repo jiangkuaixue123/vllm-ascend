@@ -11,7 +11,7 @@ from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 
 from .c8_read import _decode_e4m3fn
-from .cache_pages import PAGE_BYTES, PAGE_TOKENS, c8_byte_offset
+from .cache_pages import PAGE_TOKENS, c8_byte_offset
 
 DRAFT_HISTORY_ROWS = 2048
 DRAFT_VERIFY_WIDTH = 6
@@ -158,7 +158,7 @@ def supports_shared_history(source, table, snapshot, positions, window):
         and pages.dtype == torch.uint8
         and pages.is_contiguous()
         and pages.shape[2] == PAGE_TOKENS
-        and pages.numel() >= PAGE_BYTES
+        and pages.numel() >= PAGE_TOKENS * pages.shape[-1]
         and source.kv_storage_width == C8_ROW_BYTES
         and table.ndim == 2
         and table.stride(-1) == 1

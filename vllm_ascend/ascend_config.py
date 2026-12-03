@@ -1995,6 +1995,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         "hy4flash_share_neighbor_recall",
         "hy4flash_sharded_greedy_verify",
         "hy4flash_native_index_pages",
+        "hy4flash_compact_index_raw",
         "hy4flash_bounded_window_cache",
         "hy4flash_extra_decode_graph_request_sizes",
         "hy4flash_ccu_copy_gathers",

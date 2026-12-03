@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Request positions shared by target layers inside one captured decode forward."""
+"""Request positions shared by target layers inside one decode forward."""
 
 from dataclasses import dataclass, field
 
@@ -54,14 +54,16 @@ class VerificationLayout:
     dense_prefixes: dict = field(default_factory=dict)
 
     @classmethod
-    def for_forward(cls, context, meta, num_queries):
+    def for_forward(cls, context, meta, num_queries, *, seq_lens=None):
         # The captured warm-up and capture use the same meta but separate
         # ForwardContexts. Construct the position ops again inside the graph.
         layouts = context.additional_kwargs.setdefault("hy4flash_verification_layouts", {})
         key = (id(meta), num_queries)
         if key not in layouts:
-            num_tokens = meta.decode_seq_lens.numel() * num_queries
-            layouts[key] = cls(*decode_positions(meta.decode_seq_lens, meta.slot_mapping[:num_tokens], num_queries))
+            if seq_lens is None:
+                seq_lens = meta.decode_seq_lens
+            num_tokens = seq_lens.numel() * num_queries
+            layouts[key] = cls(*decode_positions(seq_lens, meta.slot_mapping[:num_tokens], num_queries))
         return layouts[key]
 
     def get_native_update_slots(self, table):

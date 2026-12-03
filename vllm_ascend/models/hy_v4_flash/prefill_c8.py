@@ -13,6 +13,7 @@ C8_ROPE_DIM = 64
 MIN_FUSED_PREFILL_QUERIES = 128
 WINDOW_QUERY_BATCH = 4096
 INDEX_SCORE_QUERY_BATCH = 256
+SINK_HEAD_TILE = 4
 
 
 def prefill_window_indices(logical, offsets, window):
@@ -30,30 +31,46 @@ def apply_attention_sink(context, maximum, total, sink):
 
 
 @triton.jit
-def _apply_live_mass(context, mass, logical, counts, result, HEADS: tl.constexpr, DIM: tl.constexpr):
+def _apply_live_mass(
+    context,
+    maximum,
+    total,
+    sink,
+    logical,
+    counts,
+    result,
+    HEADS: tl.constexpr,
+    DIM: tl.constexpr,
+    HEAD_TILE: tl.constexpr,
+):
     row = tl.program_id(0)
-    head = tl.program_id(1)
-    statistic = row * HEADS + head
-    channels = statistic * DIM + tl.arange(0, DIM)
+    heads = tl.program_id(1) * HEAD_TILE + tl.arange(0, HEAD_TILE)
+    valid_heads = heads < HEADS
+    statistic = row * HEADS + heads
+    channels = statistic[:, None] * DIM + tl.arange(0, DIM)[None, :]
     active = (tl.load(logical + row) >= 0) & (tl.load(counts + row) > 0)
-    value = tl.load(context + channels).to(tl.float32)
-    retained_mass = tl.load(mass + statistic)
-    tl.store(result + channels, tl.where(active, value * retained_mass, 0.0))
+    value = tl.load(context + channels, valid_heads[:, None], 0).to(tl.float32)
+    log_partition = tl.load(maximum + statistic, valid_heads, 0) + tl.log(tl.load(total + statistic, valid_heads, 1))
+    difference = log_partition - tl.load(sink + heads, valid_heads, 0)
+    retained_mass = 1.0 / (1.0 + tl.exp(-difference))
+    tl.store(result + channels, tl.where(active, value * retained_mass[:, None], 0.0), valid_heads[:, None])
 
 
 def apply_live_attention_sink(context, maximum, total, sink, logical, counts):
-    """Retain native FP32 log and sigmoid rounding and zero every inactive query."""
-    mass = (maximum + total.log() - sink).sigmoid()
+    """Apply the learned sink in FP32 and zero inactive rows in a single launch."""
     rows, heads, width = context.shape
     output = torch.empty_like(context, memory_format=torch.contiguous_format)
-    _apply_live_mass[(rows, heads)](
+    _apply_live_mass[(rows, triton.cdiv(heads, SINK_HEAD_TILE))](
         context.contiguous(),
-        mass.contiguous(),
+        maximum.contiguous(),
+        total.contiguous(),
+        sink.contiguous(),
         logical.contiguous(),
         counts.contiguous(),
         output,
         heads,
         width,
+        SINK_HEAD_TILE,
         num_warps=1,
         enable_fp_fusion=False,
     )

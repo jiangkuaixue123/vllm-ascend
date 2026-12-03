@@ -6,6 +6,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+from vllm_ascend.models.hy_v4_flash.cache_pages import COMPACT_PAGE_BYTES, PAGE_BYTES
+
 
 @pytest.mark.parametrize("heads", [8, 64])
 def test_window_batch_respects_table_stride_query_mask_and_workspace_limit(monkeypatch, heads):
@@ -62,7 +65,8 @@ def test_window_batch_respects_table_stride_query_mask_and_workspace_limit(monke
     torch.testing.assert_close(out, (live.flatten() * 7).to(out.dtype)[:, None].expand_as(out))
 
 
-def test_native_window_uses_request_pages_and_masks_inactive_queries(monkeypatch):
+@pytest.mark.parametrize("page_bytes", [PAGE_BYTES, COMPACT_PAGE_BYTES])
+def test_native_window_uses_request_pages_and_masks_inactive_queries(monkeypatch, page_bytes):
     from vllm.models.hy_v4_flash.reference import window_candidates
 
     from vllm_ascend.models.hy_v4_flash import attention as module
@@ -89,14 +93,15 @@ def test_native_window_uses_request_pages_and_masks_inactive_queries(monkeypatch
     out = query.new_empty((requests * queries, heads))
     packed = object()
     cache = SimpleNamespace(
-        shape=(tables.numel(), module.PAGE_BYTES),
+        shape=(tables.numel(), page_bytes),
         device=SimpleNamespace(type="npu"),
         view=lambda *_: packed,
     )
     calls = []
 
-    def map_rows(table, candidates):
+    def map_rows(table, candidates, *, physical_rows):
         assert table is tables
+        assert physical_rows == page_bytes // C8_ROW_BYTES
         torch.testing.assert_close(candidates, selected)
         return candidates.flatten(0, 1), (candidates >= 0).sum(-1)
 

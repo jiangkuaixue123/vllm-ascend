@@ -4,10 +4,11 @@
 
 import torch
 from torch.nn import functional as F
+from vllm.logger import logger
 from vllm.models.hy_v4_flash.reference import INDEX_DIM
 from vllm.triton_utils import tl, triton
 
-from .cache_pages import PAGE_BYTES, PAGE_TOKENS, POOL_RATIO, POOL_START, RAW_ROW_BYTES, RAW_START
+from .cache_pages import PAGE_TOKENS, POOL_RATIO, RAW_ROW_BYTES, RAW_START, pooled_page_offset, raw_rows_per_page
 
 _POSITION_AXES = 3
 
@@ -69,11 +70,12 @@ def _read_float_pool_inputs(
     STRIDE: tl.constexpr,
     BASE: tl.constexpr,
     RECORD: tl.constexpr,
+    RAW_ROWS: tl.constexpr,
     WIDTH: tl.constexpr,
 ):
     row = tl.program_id(0)
     slot = tl.load(slots + row).to(tl.int64)
-    address = slot // PAGE * STRIDE + BASE + (slot % PAGE) * RECORD
+    address = slot // PAGE * STRIDE + BASE + (slot % RAW_ROWS) * RECORD
     lane = tl.arange(0, WIDTH)
     raw_value = tl.load(cache + address // 2 + lane).to(tl.float32)
     tl.store(raw + row * WIDTH + lane, raw_value)
@@ -106,11 +108,28 @@ def _write_last_pool_update(
     tl.store(cache + start + lane, value, (physical >= 0) & (replaced == 0))
 
 
+@triton.jit
+def _reduce_projected_pool(projected, ape, norm, output, WIDTH: tl.constexpr, RATIO: tl.constexpr, EPS: tl.constexpr):
+    group = tl.program_id(0)
+    row = tl.arange(0, RATIO)
+    lane = tl.arange(0, WIDTH)
+    offset = (group * RATIO + row)[:, None] * (2 * WIDTH) + lane[None, :]
+    values = tl.load(projected + offset)
+    gates = tl.load(projected + offset + WIDTH) + tl.load(ape + row[:, None] * WIDTH + lane[None, :])
+    exponentials = tl.exp(gates - tl.max(gates, axis=0)[None, :])
+    weights = exponentials / tl.sum(exponentials, axis=0)[None, :]
+    pooled = tl.sum(values * weights, axis=0)
+    mean_square = tl.sum(pooled * pooled, axis=0) / WIDTH
+    normalized = pooled * tl.rsqrt(mean_square + EPS)
+    tl.store(output + group * WIDTH + lane, normalized * tl.load(norm + lane))
+
+
 def refresh_pool_keys(index, cache, slots, position_ndim):
     """Read and project all groups together, preserving request order for aliased destinations."""
     projection = index.pool_projection
     source, destinations = slots
     groups = destinations.numel()
+    page_bytes = cache.shape[-1]
     raw = cache.new_empty((source.numel(), INDEX_DIM), dtype=torch.float32)
     positions = cache.new_empty((_POSITION_AXES, groups), dtype=torch.int64)
     _read_float_pool_inputs[(source.numel(),)](
@@ -122,16 +141,33 @@ def refresh_pool_keys(index, cache, slots, position_ndim):
         groups,
         index.ratio,
         PAGE_TOKENS,
-        PAGE_BYTES,
+        page_bytes,
         RAW_START,
         RAW_ROW_BYTES,
+        raw_rows_per_page(page_bytes),
         INDEX_DIM,
         num_warps=1,
     )
     product = F.linear(raw, projection).view(groups, index.ratio, 2 * INDEX_DIM)
-    values, gates = product.split(INDEX_DIM, dim=-1)
-    pooled = (values * (gates + index.intra_group_ape).softmax(dim=1)).sum(dim=1)
-    pooled = F.rms_norm(pooled, (INDEX_DIM,), index.key_norm.weight, index.eps).bfloat16()
+    if getattr(index, "fuse_pool_reduction", False):
+        # Keep projection, pooling, and normalization in FP32 up to the existing BF16 boundary.
+        pooled = product.new_empty((groups, INDEX_DIM), dtype=torch.bfloat16)
+        _reduce_projected_pool[(groups,)](
+            product,
+            index.intra_group_ape,
+            index.key_norm.weight,
+            pooled,
+            INDEX_DIM,
+            index.ratio,
+            index.eps,
+            num_warps=1,
+            enable_fp_fusion=False,
+        )
+        logger.info_once("HYV4 Flash fuses the native IndexPool FP32 group reduction.")
+    else:
+        values, gates = product.split(INDEX_DIM, dim=-1)
+        pooled = (values * (gates + index.intra_group_ape).softmax(dim=1)).sum(dim=1)
+        pooled = F.rms_norm(pooled, (INDEX_DIM,), index.key_norm.weight, index.eps).bfloat16()
     keys = index._encode_rotated(pooled, positions[0] if position_ndim == 1 else positions, full_graph=True)
     _write_last_pool_update[(groups,)](
         cache.view(torch.bfloat16),
@@ -141,7 +177,7 @@ def refresh_pool_keys(index, cache, slots, position_ndim):
         triton.next_power_of_2(groups),
         INDEX_DIM,
         PAGE_TOKENS // index.ratio,
-        PAGE_BYTES // 2,
-        POOL_START // 2,
+        page_bytes // 2,
+        pooled_page_offset(page_bytes) // 2,
         num_warps=1,
     )
