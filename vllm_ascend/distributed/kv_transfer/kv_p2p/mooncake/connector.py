@@ -11,6 +11,7 @@ scheduling details belong in those implementations rather than in this facade.
 """
 
 from collections.abc import Mapping
+from operator import attrgetter
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -59,7 +60,9 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import (
 if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
     from vllm.v1.attention.backend import AttentionMetadata
+    from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
@@ -255,6 +258,27 @@ class MooncakePullConnector(MooncakeBaseConnector):
             self.connector_worker = MooncakePullConnectorWorker(vllm_config, str(self.engine_id), kv_cache_config)
         else:
             raise ValueError(f"Unsupported KVConnectorRole: {role}")
+
+    def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
+        super().bind_gpu_block_pool(gpu_block_pool)
+        if (
+            gpu_block_pool.enable_caching
+            or not self.kv_transfer_config.is_kv_consumer
+            or self.kv_transfer_config.is_kv_producer
+        ):
+            return
+
+        get_new_blocks = gpu_block_pool.get_new_blocks
+        block_id = attrgetter("block_id")
+
+        def get_new_blocks_in_physical_order(num_blocks: int) -> list["KVCacheBlock"]:
+            blocks = get_new_blocks(num_blocks)
+            # Released runs can reappear in reverse order. Order the selected
+            # blocks before assigning token positions so pulls can coalesce them.
+            blocks.sort(key=block_id)
+            return blocks
+
+        gpu_block_pool.get_new_blocks = get_new_blocks_in_physical_order  # type: ignore[method-assign]
 
 
 class MooncakePushConnector(MooncakeBaseConnector):
