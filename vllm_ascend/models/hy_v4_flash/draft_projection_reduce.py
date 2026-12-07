@@ -123,3 +123,26 @@ def configure_draft_sums(draft, group, config, query_width):
             for layer in layers:
                 if ordinary_projection(layer):
                     layer.custom_op = DraftRowParallelOp(layer, reducers)
+
+
+def configure_non_sp_layer_sums(layers, group, config):
+    """Install checked CCU BF16 reductions on non-SP target layers (e.g. dense layer 0)."""
+    tp = get_tp_group()
+    limit = min(config.scheduler_config.max_num_batched_tokens, _MAX_ORDERED_ROWS)
+    batches = {1, *(config.compilation_config.decode_cudagraph_capture_request_sizes or ())}
+    spec = config.speculative_config
+    widths = {1, spec.num_speculative_tokens + 1} if spec is not None else {1}
+    row_sizes = {batch * w for batch in batches for w in widths if 0 < batch * w <= limit}
+    plans = {}
+    for rows in sorted(row_sizes):
+        reducer = check_plan(rows, group, tp)
+        if reducer is not None:
+            plans[rows] = reducer
+    if not plans:
+        return
+    for layer in layers:
+        if getattr(layer, "sequence_parallel", False):
+            continue
+        for proj in (getattr(layer.self_attn, "o_proj", None), getattr(layer.mlp, "down_proj", None)):
+            if proj is not None and ordinary_projection(proj):
+                proj.custom_op = DraftRowParallelOp(proj, plans)

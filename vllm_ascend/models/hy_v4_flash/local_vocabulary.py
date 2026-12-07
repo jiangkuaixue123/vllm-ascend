@@ -4,7 +4,6 @@
 from weakref import ref
 
 import torch
-import torch_npu
 import torch.distributed as dist
 from torch import nn
 from torch.nn import functional as F
@@ -15,7 +14,6 @@ from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbed
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
-from vllm_ascend.quantization.nz import fp4_packed_nz
 
 _TP_SIZE = 8
 _DEFAULT_VERIFY_ROWS = 6
@@ -59,8 +57,6 @@ class LocalVocabulary(nn.Module):
         self.copy_group = copy_group
         self.register_buffer("table", None, persistent=False)
         self.register_buffer("projection", None, persistent=False)
-        self.register_buffer("fp4_weight", None, persistent=False)
-        self.register_buffer("fp4_scales", None, persistent=False)
         self.start = embedding.shard_indices.org_vocab_start_index
 
     @staticmethod
@@ -91,10 +87,6 @@ class LocalVocabulary(nn.Module):
             self.table = embedding.weight.new_empty((embedding.org_vocab_size, width))
             self.projection = torch.empty_like(head.weight, dtype=torch.float32, memory_format=torch.contiguous_format)
         self.projection.copy_(head.weight)
-        if head.weight.shape[1] % 32 == 0:
-            packed, scales = torch_npu.npu_dynamic_mx_quant(head.weight, dst_type=torch_npu.float4_e2m1fn_x2)
-            self.fp4_weight = fp4_packed_nz().cast(packed.view(torch.uint8)).t()
-            self.fp4_scales = scales.view(torch.uint8).transpose(0, 1)
         self.table.narrow(0, self.start, local_rows).copy_(embedding.weight)
         for rank, source in enumerate(group.ranks):
             shard = self.table.narrow(0, rank * local_rows, local_rows)
@@ -126,32 +118,11 @@ class LocalVocabulary(nn.Module):
             return torch.mm(hidden, self.head().weight.T, out_dtype=torch.float32)
         return F.linear(hidden.float(), self.projection)
 
-    def _shortlist_local_max(self, hidden):
-        if self.fp4_weight is None or hidden.dtype != torch.bfloat16:
-            return self.project(hidden).max(dim=-1)
-        act, act_scale = torch_npu.npu_dynamic_mx_quant(hidden, dst_type=torch.float8_e4m3fn)
-        approx = torch_npu.npu_quant_matmul(
-            act,
-            self.fp4_weight,
-            self.fp4_scales,
-            pertoken_scale=act_scale,
-            pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
-            scale_dtype=torch_npu.float8_e8m0fnu,
-            group_sizes=[0, 0, 32],
-            output_dtype=torch.bfloat16,
-            x2_dtype=torch_npu.float4_e2m1fn_x2,
-        )
-        top_idx = approx.topk(32, dim=-1).indices
-        rows = self.projection.index_select(0, top_idx.flatten()).view(*top_idx.shape, hidden.shape[-1])
-        reranked = torch.bmm(rows, hidden.float().unsqueeze(-1)).squeeze(-1)
-        best_val, best_pos = reranked.max(dim=-1)
-        best_idx = top_idx.gather(-1, best_pos.unsqueeze(-1)).squeeze(-1)
-        return best_val, best_idx
-
     def greedy(self, hidden):
-        value, index = self._shortlist_local_max(hidden)
+        scores = self.project(hidden)
+        value, index = scores.max(dim=-1)
         rows = hidden.shape[0]
-        packet = value.new_empty(rows * 2, dtype=torch.int32)
+        packet = scores.new_empty(rows * 2, dtype=torch.int32)
         gathered = packet.new_empty(_TP_SIZE * packet.numel())
         _pack_winner[(rows,)](value, index, packet, self.start, num_warps=1)
         group = get_tp_group().device_group if self.copy_group is None else self.copy_group

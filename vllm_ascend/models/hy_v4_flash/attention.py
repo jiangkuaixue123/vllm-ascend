@@ -78,7 +78,7 @@ from .layer_recall import SharedRecallRows, paired_recall_layer, recall_rows_for
 from .mla_prolog import CANNBotBf16MlaProlog
 from .native_pool_updates import plan_pool_refresh, refresh_pool_keys
 from .ordered_verification_scatter import rank_ordered_scatter, supports_ordered_scatter
-from .output_gate import gate_dynamic_mx_quant
+from .output_gate import gate_dynamic_mx_quant, gate_dynamic_mx_quant_padded, rms_norm_128_exact
 from .packed_query import ACL_FORMAT_ND, MLAAbsorptionWeights, kv_b_weight_views, pack_rotary_query
 from .prefill_c8 import (
     C8_QUERY_DIM,
@@ -772,9 +772,12 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         else:
             q_pe, k_pe = self.rotary_emb(positions, q_pe.reshape(q.shape[0], -1).contiguous(), k_pe.contiguous())
             q_pe = q_pe.reshape(-1, self.local_heads, self.rope_dim)
-        out = hidden_states.new_zeros((q.shape[0], self.local_heads * self.v_dim))
         meta = get_flash_attention_metadata() if self.fuse_attn_output_gate or self.overlap_attn_output_gate else None
         full_decode = meta is not None and meta.decode_seq_lens is not None
+        if full_decode and meta.query_start_loc[-1] == q.shape[0]:
+            out = hidden_states.new_empty((q.shape[0], self.local_heads * self.v_dim))
+        else:
+            out = hidden_states.new_zeros((q.shape[0], self.local_heads * self.v_dim))
         fuse_gate = self.fuse_attn_output_gate and full_decode and self._can_fuse_output_gate(out)
         sharded_verify = (
             self.overlap_verify_projections
@@ -822,7 +825,18 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             and torch_npu.get_npu_format(gate) == ACL_FORMAT_ND
         ):
             logger.info_once("HYV4 Flash fuses the output gate and MXFP8 input quantization.")
-            quantized, scale = gate_dynamic_mx_quant(out, gate)
+            rows = out.shape[0]
+            missing = -rows % 8
+            if (
+                missing
+                and self.sequence_parallel_output
+                and self.ordered_scatter_group is not None
+                and full_decode
+                and (rows + 7) // 8 in self.ordered_scatter_shards
+            ):
+                quantized, scale = gate_dynamic_mx_quant_padded(out, gate, rows + missing)
+            else:
+                quantized, scale = gate_dynamic_mx_quant(out, gate)
             output = self.o_proj(PreparedLinearInput(quantized, scale, out.dtype))[0]
         else:
             if fuse_gate:
@@ -877,11 +891,22 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
 
     def _write_cache_rows(self, cache, meta, hidden, kv_c, k_pe, positions, num_tokens, *, full_graph, packed_kv=None):
         slots = meta.slot_mapping[:num_tokens]
-        keys = (
-            self.indexer.token_key_norm(self.indexer.token_key_projection(hidden[:num_tokens])[0]).bfloat16()
-            if self.indexer is not None
-            else None
-        )
+        if self.indexer is not None:
+            raw_key = self.indexer.token_key_projection(hidden[:num_tokens])[0]
+            if (
+                raw_key.device.type == "npu"
+                and raw_key.dtype == self.indexer.token_key_norm.weight.dtype == torch.bfloat16
+                and raw_key.ndim == 2
+                and raw_key.shape[1] == 128
+                and raw_key.is_contiguous()
+                and self.indexer.token_key_norm.weight.is_contiguous()
+                and 0 < raw_key.shape[0] <= 192
+            ):
+                keys = rms_norm_128_exact(raw_key, self.indexer.token_key_norm.weight, self.indexer.eps)
+            else:
+                keys = self.indexer.token_key_norm(raw_key).bfloat16()
+        else:
+            keys = None
         if (
             self.fuse_c8_write
             and cache.device.type == "npu"
@@ -1335,6 +1360,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             and meta.block_table.stride(-1) == 1
         ):
             native_rows = []
+        all_shared_517 = shared_positions is not None
         for request in range(seq_lens.shape[0]):
             start = request * num_queries
             stop = start + num_queries
@@ -1465,6 +1491,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
                     cache, table, block_size, shared_positions[request], mask_padding=True
                 )
                 rows = history.unfold(0, window, 1).transpose(1, 2)
+            all_shared_517 = False
             self._attend_decoded(q, selected, rows, wv, out[start:stop], split_pv=split_pv, scores=scores)
         if native_rows is not None:
             shared = reused_rows if reused_rows is not None else published_rows
@@ -1487,7 +1514,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         if self.resident_pool is not None and not refreshed_pool:
             # This operation is captured in multi-request and one-token graphs as well.
             self.resident_pool.invalidate()
-        if shared_positions is not None:
+        if shared_positions is not None and not all_shared_517:
             # Inactive queries may overlap live KV rows in the unfolded view.
             out[:num_tokens].masked_fill_(~live.reshape(-1, 1), 0)
 

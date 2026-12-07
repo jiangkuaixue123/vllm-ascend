@@ -15,6 +15,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_sh
 
 from .attention import AscendHYV4FlashAttention, FlashAttentionBackend, get_flash_attention_metadata
 from .dfly_config import METHOD
+from .draft_projection_reduce import configure_non_sp_layer_sums
 from .engram import FlashEngram, FlashNgramHashState, join_feature_projections
 from .ihc import FlashHCHeadLayer, FlashHCLayer
 from .local_vocabulary import LocalVocabulary
@@ -211,6 +212,8 @@ class AscendHYV4FlashModel(HYV4FlashModel):
                         layer.self_attn.ordered_scatter_group = self.copy_group
                         layer.self_attn.ordered_scatter_rank = tp.rank_in_group
                         layer.self_attn.ordered_scatter_shards = checked_shards
+            if vllm_config.additional_config.get("hy4flash_draft_projection_sums", False):
+                configure_non_sp_layer_sums(self.layers, self.copy_group, vllm_config)
         self.uses_dfly = vllm_config.speculative_config is not None
         self.local_vocabulary = None
         self.join_feature_layers = (
