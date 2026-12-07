@@ -212,8 +212,17 @@ class FlashDFlySpeculator(DraftModelSpeculator):
         if local_greedy:
             logger.info_once("HYV4 Flash selects DFly tokens from eight rank-local FP32 vocabulary winners.")
         previous = ids[:, 0].contiguous()
+        hidden_gates = self.model.hidden_correction.project_hidden_batch(
+            hidden[:, 1 : self.num_speculative_steps + 1]
+        )
         for step in range(self.num_speculative_steps):
-            corrected = self.model.hidden_correction(hidden[:, step + 1], self.target.embed_input_ids(previous))
+            prev_embed = self.target.embed_input_ids(previous)
+            if hidden_gates is not None:
+                corrected = self.model.hidden_correction.forward_with_hidden_gate(
+                    hidden[:, step + 1], hidden_gates[:, step], prev_embed
+                )
+            else:
+                corrected = self.model.hidden_correction(hidden[:, step + 1], prev_embed)
             if local_greedy:
                 previous = vocabulary.greedy(corrected)
             else:

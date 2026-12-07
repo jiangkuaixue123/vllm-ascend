@@ -42,11 +42,32 @@ def _ihc_post_kernel(
     tl.store(output + lane * HIDDEN_SIZE + col, r + p * x, mask)
 
 
+@triton.jit
+def _ihc_post_4ch_kernel(
+    hidden,
+    residual,
+    gates,
+    output,
+    HIDDEN_SIZE: tl.constexpr,
+    CHANNELS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    token = tl.program_id(0)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = col < HIDDEN_SIZE
+    x = tl.load(hidden + token * HIDDEN_SIZE + col, mask, 0.0).to(tl.float32)
+    for channel in tl.static_range(CHANNELS):
+        lane = token * CHANNELS + channel
+        r = tl.load(residual + lane * HIDDEN_SIZE + col, mask, 0.0).to(tl.float32)
+        p = tl.load(gates + lane)
+        tl.store(output + lane * HIDDEN_SIZE + col, r + p * x, mask)
+
+
 def fused_ihc_post(hidden, residual, gates):
     tokens, channels, hidden_size = residual.shape
     output = torch.empty_like(residual)
     block_size = 1024
-    _ihc_post_kernel[(tokens, channels, triton.cdiv(hidden_size, block_size))](
+    _ihc_post_4ch_kernel[(tokens, triton.cdiv(hidden_size, block_size))](
         hidden,
         residual,
         gates,

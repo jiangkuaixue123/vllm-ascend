@@ -5,6 +5,7 @@ from typing import NamedTuple
 
 import torch
 from vllm.models.hy_v4_flash.reference import mla_attention_probs
+from .attention_logits import build_mla_logits
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE
@@ -142,7 +143,13 @@ def prepare_draft_operands(cache, table, draft, history, anchor, page_size):
 
 def attend_draft_history(query, cache, table, draft, history, anchor, sink, scale, page_size):
     keys, values, selected = prepare_draft_operands(cache, table, draft, history, anchor, page_size)
-    width = draft.shape[1]
+    batch, width = draft.shape[0], draft.shape[1]
+    if batch == 1:
+        heads, head_dim = query.shape[1], query.shape[2]
+        scores = torch.mm(query.reshape(width * heads, head_dim).float(), keys[0].T).view(width, heads, -1)
+        logits = build_mla_logits(scores, selected[0], sink, scale)
+        probs = logits.softmax(dim=-1)[..., :-1]
+        return torch.mm(probs.reshape(width * heads, -1), values[0]).view(width, heads, _LATENT_DIM).to(query.dtype)
     expanded = keys[:, None].expand(-1, width, -1, -1).flatten(0, 1).contiguous()
     probabilities = mla_attention_probs(query, expanded, selected.flatten(0, 1), sink, scale)
     values = values[:, None].expand(-1, width, -1, -1).flatten(0, 1)

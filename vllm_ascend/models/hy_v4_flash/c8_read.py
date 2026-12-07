@@ -257,3 +257,124 @@ def gather_c8_qk(query, cache, block_table, block_size, positions):
         enable_fp_fusion=False,
     )
     return scores, values
+
+
+@triton.jit
+def _read_window_shared(
+    cache,
+    rope_cache,
+    scale_cache,
+    block_table,
+    history,
+    keys,
+    values,
+    TOTAL_ROWS: tl.constexpr,
+    LATENT: tl.constexpr,
+    ROPE: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    ROW_BYTES: tl.constexpr,
+    ROWS: tl.constexpr,
+    SCALE_TILE: tl.constexpr,
+):
+    row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    group = tl.program_id(1)
+    lane = group * SCALE_TILE + tl.arange(0, SCALE_TILE)
+    in_bounds = row < TOTAL_ROWS
+    position = tl.load(history + row, in_bounds, -1)
+    live = in_bounds & (position >= 0)
+    page = tl.load(block_table + position // PAGE_SIZE, live, 0).to(tl.int64)
+    offset = c8_byte_offset(page, position, PAGE_SIZE, ROW_BYTES)
+    if group * SCALE_TILE < LATENT:
+        bits = tl.load(cache + offset[:, None] + lane[None, :], live[:, None], 0)
+        scale = tl.load(scale_cache + offset // 4 + (LATENT + 2 * ROPE) // 4 + group, live, 0.0)
+        data = _decode_e4m3fn(bits) * scale[:, None]
+        tl.store(keys + row[:, None] * (LATENT + ROPE) + lane[None, :], data, in_bounds[:, None])
+        tl.store(values + row[:, None] * LATENT + lane[None, :], data, in_bounds[:, None])
+    else:
+        data = tl.load(
+            rope_cache + (offset // 2)[:, None] + LATENT // 2 + (lane - LATENT)[None, :],
+            live[:, None] & (lane[None, :] < LATENT + ROPE),
+            0.0,
+        ).to(tl.float32)
+        tl.store(
+            keys + row[:, None] * (LATENT + ROPE) + lane[None, :],
+            data,
+            in_bounds[:, None] & (lane[None, :] < LATENT + ROPE),
+        )
+
+
+@triton.jit
+def _window_softmax_embed(
+    scores,
+    selected,
+    sink,
+    probs,
+    HEADS: tl.constexpr,
+    QUERIES: tl.constexpr,
+    WINDOW: tl.constexpr,
+    TOTAL_COLS: tl.constexpr,
+    SCALE: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    q = pid // HEADS
+    h = pid % HEADS
+    row_base = pid * TOTAL_COLS
+    cols = tl.arange(0, WINDOW)
+    cand = tl.load(selected + q * WINDOW + cols)
+    s = tl.load(scores + row_base + q + cols)
+    logit = tl.where(cand >= 0, s * SCALE, float('-inf'))
+    sink_val = tl.load(sink + h)
+    max_val = tl.maximum(tl.max(logit, axis=0), sink_val)
+    exps = tl.exp(logit - max_val)
+    denom = tl.sum(exps, axis=0) + tl.exp(sink_val - max_val)
+    p = exps / denom
+    zeros = tl.zeros((8,), dtype=tl.float32)
+    pad = tl.arange(0, 8)
+    tl.store(probs + row_base + pad, zeros, pad < q)
+    tail = q + WINDOW + pad
+    tl.store(probs + row_base + tail, zeros, tail < TOTAL_COLS)
+    tl.store(probs + row_base + q + cols, p)
+
+
+def attend_c8_window_shared(query, cache, block_table, block_size, history, selected, sink, scale):
+    """Single-copy 517-row FP32 sliding-window attention eliminating 6x KV copy."""
+    queries, heads, head_dim = query.shape
+    window = selected.shape[-1]
+    total_rows = history.shape[-1]
+    keys = cache.new_empty((total_rows, _LATENT + _ROPE), dtype=torch.float32)
+    values = cache.new_empty((total_rows, _LATENT), dtype=torch.float32)
+    _read_window_shared[(triton.cdiv(total_rows, _WINDOW_ROW_TILE), triton.cdiv(_LATENT + _ROPE, SFA_QSFA_TILE_SIZE))](
+        cache,
+        cache.view(torch.bfloat16),
+        cache.view(torch.float32),
+        block_table,
+        history,
+        keys,
+        values,
+        total_rows,
+        _LATENT,
+        _ROPE,
+        block_size,
+        cache.shape[-1],
+        _WINDOW_ROW_TILE,
+        SFA_QSFA_TILE_SIZE,
+        num_warps=1,
+        enable_fp_fusion=False,
+    )
+    q_flat = query.reshape(queries * heads, head_dim).float()
+    scores = torch.mm(q_flat, keys.T)
+    probs = torch.empty_like(scores)
+    _window_softmax_embed[(queries * heads,)](
+        scores,
+        selected.contiguous(),
+        sink.contiguous(),
+        probs,
+        heads,
+        queries,
+        window,
+        total_rows,
+        scale,
+        num_warps=1,
+        enable_fp_fusion=False,
+    )
+    return torch.mm(probs, values).view(queries, heads, _LATENT).to(query.dtype)

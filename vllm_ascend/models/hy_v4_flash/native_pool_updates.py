@@ -106,6 +106,22 @@ def _write_last_pool_update(
     tl.store(cache + start + lane, value, (physical >= 0) & (replaced == 0))
 
 
+@triton.jit
+def _reduce_projected_pool(projected, ape, norm, output, WIDTH: tl.constexpr, RATIO: tl.constexpr, EPS: tl.constexpr):
+    group = tl.program_id(0)
+    row = tl.arange(0, RATIO)
+    lane = tl.arange(0, WIDTH)
+    offset = (group * RATIO + row)[:, None] * (2 * WIDTH) + lane[None, :]
+    values = tl.load(projected + offset)
+    gates = tl.load(projected + offset + WIDTH) + tl.load(ape + row[:, None] * WIDTH + lane[None, :])
+    exponentials = tl.exp(gates - tl.max(gates, axis=0)[None, :])
+    weights = exponentials / tl.sum(exponentials, axis=0)[None, :]
+    pooled = tl.sum(values * weights, axis=0)
+    mean_square = tl.sum(pooled * pooled, axis=0) / WIDTH
+    normalized = pooled * tl.rsqrt(mean_square + EPS)
+    tl.store(output + group * WIDTH + lane, normalized * tl.load(norm + lane))
+
+
 def refresh_pool_keys(index, cache, slots, position_ndim):
     """Read and project all groups together, preserving request order for aliased destinations."""
     projection = index.pool_projection
@@ -129,9 +145,18 @@ def refresh_pool_keys(index, cache, slots, position_ndim):
         num_warps=1,
     )
     product = F.linear(raw, projection).view(groups, index.ratio, 2 * INDEX_DIM)
-    values, gates = product.split(INDEX_DIM, dim=-1)
-    pooled = (values * (gates + index.intra_group_ape).softmax(dim=1)).sum(dim=1)
-    pooled = F.rms_norm(pooled, (INDEX_DIM,), index.key_norm.weight, index.eps).bfloat16()
+    pooled = product.new_empty((groups, INDEX_DIM), dtype=torch.bfloat16)
+    _reduce_projected_pool[(groups,)](
+        product,
+        index.intra_group_ape,
+        index.key_norm.weight,
+        pooled,
+        INDEX_DIM,
+        index.ratio,
+        index.eps,
+        num_warps=1,
+        enable_fp_fusion=False,
+    )
     keys = index._encode_rotated(pooled, positions[0] if position_ndim == 1 else positions, full_graph=True)
     _write_last_pool_update[(groups,)](
         cache.view(torch.bfloat16),

@@ -99,13 +99,71 @@ def _pack_rotary_query(
         tl.store(query + destination + lane, value)
 
 
+@triton.jit
+def _pack_rotary_query_tiled(
+    query_rope,
+    key_rope,
+    latent,
+    positions,
+    cache,
+    query,
+    key,
+    HEADS: tl.constexpr,
+    ROPE: tl.constexpr,
+    LATENT_DIM: tl.constexpr,
+    QUERY_ROW: tl.constexpr,
+    QUERY_HEAD: tl.constexpr,
+    KEY_ROW: tl.constexpr,
+    LATENT_ROW: tl.constexpr,
+    LATENT_HEAD: tl.constexpr,
+    LATENT_COL: tl.constexpr,
+    POSITION_AXIS: tl.constexpr,
+    POSITION_ROW: tl.constexpr,
+    HEIGHT: tl.constexpr,
+    WIDTH: tl.constexpr,
+    CACHE_ROWS: tl.constexpr,
+    HEAD_TILE: tl.constexpr,
+):
+    token = tl.program_id(0)
+    first_head = tl.program_id(1) * HEAD_TILE
+    pair = tl.arange(0, ROPE // 2)
+    column = tl.arange(0, ROPE)
+    if POSITION_AXIS == 0:
+        position = tl.load(positions + token * POSITION_ROW)
+    else:
+        axis = tl.where((pair % 3 == 1) & (pair <= 3 * HEIGHT), 1, 0)
+        axis = tl.where((pair % 3 == 2) & (pair <= 3 * WIDTH), 2, axis)
+        position = tl.load(positions + axis * POSITION_AXIS + token * POSITION_ROW)
+    position = tl.where(position < 0, position + CACHE_ROWS, position)
+    cosine = tl.load(cache + position * ROPE + pair)
+    sine = tl.load(cache + position * ROPE + ROPE // 2 + pair)
+    if first_head >= HEADS:
+        rotary = tl.load(key_rope + token * KEY_ROW + column)
+        even, odd = tl.split(tl.reshape(rotary, (ROPE // 2, 2)))
+        rotated = tl.interleave(even * cosine - odd * sine, odd * cosine + even * sine)
+        tl.store(key + token * ROPE + column, rotated)
+    else:
+        lane = tl.arange(0, LATENT_DIM)
+        for offset in tl.static_range(HEAD_TILE):
+            head = first_head + offset
+            if head < HEADS:
+                rotary = tl.load(query_rope + token * QUERY_ROW + head * QUERY_HEAD + column)
+                even, odd = tl.split(tl.reshape(rotary, (ROPE // 2, 2)))
+                rotated = tl.interleave(even * cosine - odd * sine, odd * cosine + even * sine)
+                destination = (token * HEADS + head) * (LATENT_DIM + ROPE)
+                tl.store(query + destination + LATENT_DIM + column, rotated)
+                value = tl.load(latent + token * LATENT_ROW + head * LATENT_HEAD + lane * LATENT_COL)
+                tl.store(query + destination + lane, value)
+
+
 def pack_rotary_query(query_rope, key_rope, latent, positions, cache, sections):
     """Append the interleaved rotary lanes directly to a contiguous absorbed query."""
     tokens, heads, rope = query_rope.shape
     latent_dim = latent.shape[-1]
     query = latent.new_empty((tokens, heads, latent_dim + rope))
     key = key_rope.new_empty((tokens, rope))
-    _pack_rotary_query[(tokens, heads + 1)](
+    head_tile = 4 if heads >= 4 and heads % 4 == 0 else 1
+    _pack_rotary_query_tiled[(tokens, triton.cdiv(heads, head_tile) + 1)](
         query_rope,
         key_rope,
         latent,
@@ -123,6 +181,7 @@ def pack_rotary_query(query_rope, key_rope, latent, positions, cache, sections):
         sections[1],
         sections[2],
         cache.shape[0],
+        head_tile,
         num_warps=1,
     )
     return query, key

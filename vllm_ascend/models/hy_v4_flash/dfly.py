@@ -153,6 +153,23 @@ class DFlyHiddenCorrection(nn.Module):
         correction, _ = self.down_proj(self.act(gate_up))
         return hidden + correction
 
+    def project_hidden_batch(self, hidden_steps):
+        weight = self.gate_up_proj.weight
+        h_dim = hidden_steps.shape[-1]
+        if weight.shape[1] != 2 * h_dim or self.gate_up_proj.bias is not None:
+            return None
+        flat = hidden_steps.reshape(-1, h_dim)
+        normed = self.hidden_norm(flat)
+        out = torch.nn.functional.linear(normed, weight[:, :h_dim])
+        return out.view(*hidden_steps.shape[:-1], out.shape[-1])
+
+    def forward_with_hidden_gate(self, hidden, hidden_gate, previous_embed):
+        weight = self.gate_up_proj.weight
+        h_dim = hidden.shape[-1]
+        embed_gate = torch.nn.functional.linear(self.embed_norm(previous_embed), weight[:, h_dim:])
+        correction, _ = self.down_proj(self.act(hidden_gate + embed_gate))
+        return hidden + correction
+
 
 class FlashDFlyDraft(nn.Module):
     fall_back_to_pt_during_load = False

@@ -44,7 +44,7 @@ from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 from vllm_ascend.utils import attention_calculation_stream, npu_stream_switch
 
 from .attention_logits import build_mla_logits
-from .c8_read import gather_c8_qk, gather_c8_rows, gather_c8_window_operands
+from .c8_read import attend_c8_window_shared, gather_c8_qk, gather_c8_rows, gather_c8_window_operands
 from .c8_write import write_c8_rows
 from .cache_pages import (
     ALLOCATED_ROW_BYTES,
@@ -67,6 +67,7 @@ from .index_pool_fp8 import (
     shared_query_frequencies,
 )
 from .index_pool_select import (
+    select_lightning_paged_pool,
     select_native_page_pool,
     select_paged_pool,
     select_request_partitioned_pool,
@@ -1248,6 +1249,33 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         refreshed_pool = False
         if (
             use_paged_pool
+            and self.page_planes
+            and compact_refresh
+            and cache.shape[-1] == PAGE_BYTES
+            and seq_lens.shape[0] == 1
+        ):
+            if query_stream is not None:
+                consumer = torch.npu.current_stream()
+                consumer.wait_stream(query_stream)
+                index_query.record_stream(consumer)
+                index_weight.record_stream(consumer)
+            ratio, budget = self.indexer.ratio, self.indexer.budget
+            max_groups = self.max_model_len // ratio
+            assigned_rows = select_lightning_paged_pool(
+                index_query,
+                index_weight,
+                cache,
+                meta.block_table[:1],
+                logical,
+                seq_lens,
+                max_groups,
+                ratio,
+                budget,
+                plans=layout.visible_pool_pages if layout is not None else None,
+            )
+            logger.info_once('HYV4 Flash selects compressed IndexPool groups with A5 LightningIndexer.')
+        elif (
+            use_paged_pool
             and self.shard_indexpool_scores
             and self.page_planes
             and seq_lens.shape[0] > 1
@@ -1420,14 +1448,16 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
                 and shared_positions is not None
                 and q.dtype == torch.bfloat16
                 and table.is_contiguous()
+                and num_queries <= 8
+                and window == 512
+                and shared_positions[request].shape[-1] == window + num_queries - 1
             ):
-                keys, rows = gather_c8_window_operands(
-                    cache, table, block_size, shared_positions[request], num_queries, window
+                context = attend_c8_window_shared(
+                    q, cache, table, block_size, shared_positions[request], selected, self.learnable_sink_param, self.scale
                 )
-                scores = torch.bmm(q.float(), keys)
-                if torch_npu.get_npu_format(scores) != ACL_FORMAT_ND:
-                    scores = torch_npu.npu_format_cast(scores, ACL_FORMAT_ND)
-                logger.info_once("HYV4 Flash packs sliding-window C8 rows directly into verification operands.")
+                out[start:stop].copy_(_head_bmm(context, wv).reshape_as(out[start:stop]))
+                logger.info_once("HYV4 Flash uses shared 517-row FP32 sliding-window attention.")
+                continue
             elif shared_positions is None:
                 rows = self._gather_attention_rows(cache, table, block_size, selected, mask_padding=True)
             else:
