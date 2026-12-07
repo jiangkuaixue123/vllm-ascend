@@ -32,7 +32,7 @@ from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.moe_utils import cumsum_group_list, maybe_normalize_mxfp_scale_layout
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts  # noqa: F401
-from vllm_ascend.quantization.nz import mxfp8_nz
+from vllm_ascend.quantization.nz import fp4_packed_nz, mxfp8_nz
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg, get_dynamic_mx_quant_scale_alg
 from vllm_ascend.utils import (
     FP8_METHOD,
@@ -374,6 +374,8 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         ascend_config = get_ascend_config()
         self.dynamic_eplb = False if vllm_config.use_v2_model_runner else ascend_config.eplb_config.dynamic_eplb
         self.use_expert_weight_list = self.dynamic_eplb or vllm_config.parallel_config.enable_eplb
+        self.packed_down_projection = False
+        self.packed_gate_up_projection = False
         self._dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
         model_config = getattr(vllm_config, "model_config", None)
         text_config = getattr(model_config, "hf_text_config", None)
@@ -535,7 +537,11 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
 
         use_mega_moe = use_cann_megamoe(get_current_vllm_config())
         if not use_mega_moe and not self.use_expert_weight_list:
-            self._process_batched_weights(layer)
+            self._process_batched_weights(
+                layer,
+                packed_down_projection=self.packed_down_projection,
+                packed_gate_up_projection=self.packed_gate_up_projection,
+            )
             layer._mxfp8_transformed = True
             return
 
@@ -583,16 +589,23 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         torch.npu.empty_cache()
 
     @staticmethod
-    def _process_batched_weights(layer: torch.nn.Module) -> None:
+    def _process_batched_weights(
+        layer: torch.nn.Module, *, packed_down_projection: bool = False, packed_gate_up_projection: bool = False
+    ) -> None:
         """Keep the non-EPLB GMM path on graph-stable batched tensors."""
         if not hasattr(layer, "_mxfp8_moe_buffers"):
             layer._mxfp8_moe_buffers = {}
-        for weight_name in ("w13_weight", "w2_weight"):
+        for weight_name, packed in (("w13_weight", packed_gate_up_projection), ("w2_weight", packed_down_projection)):
             weight = getattr(layer, weight_name)
             scale = getattr(layer, f"{weight_name}_scale")
             groups, channels, scale_size = scale.shape
             target_scale = scale.data.reshape(groups, channels, scale_size // 2, 2)
-            if weight_name not in layer._mxfp8_moe_buffers:
+            if packed:
+                layer._mxfp8_moe_buffers[weight_name] = (
+                    fp4_packed_nz().cast(weight.data).transpose(1, 2),
+                    target_scale.transpose(1, 2),
+                )
+            elif weight_name not in layer._mxfp8_moe_buffers:
                 layer._mxfp8_moe_buffers[weight_name] = maybe_trans_nz_with_scale(
                     weight.data,
                     target_scale,
@@ -792,6 +805,16 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         dispose_tensor(mlp_compute_input.hidden_states)
         return hidden_states, maybe_normalize_mxfp_scale_layout(out_scale)
 
+    def _grouped_weight_scaling(self, layer, weight_name, packed):
+        scale = self._get_weights(layer, f"{weight_name}_scale")
+        if packed:
+            return {
+                "antiquant_scale": scale,
+                "x_dtype": torch.float8_e4m3fn,
+                "weight_dtype": torch_npu.float4_e2m1fn_x2,
+            }
+        return {"scale": scale, "scale_dtype": torch_npu.float8_e8m0fnu}
+
     def apply_gmm1(self, mlp_compute_input: MoEMlpComputeInput):
         hidden_states = mlp_compute_input.hidden_states
         hidden_states, pertoken_scale = self._quant_hidden_states(hidden_states, mlp_compute_input.dynamic_scale)
@@ -800,7 +823,6 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         hidden_states = torch_npu.npu_grouped_matmul(
             x=[hidden_states],
             weight=self._get_weights(layer, "w13_weight"),
-            scale=self._get_weights(layer, "w13_weight_scale"),
             per_token_scale=[pertoken_scale],
             bias=None,
             split_item=2,
@@ -808,8 +830,8 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
             group_list=mlp_compute_input.group_list,
             group_list_type=mlp_compute_input.group_list_type,
             output_dtype=torch.bfloat16,
-            scale_dtype=torch_npu.float8_e8m0fnu,
             per_token_scale_dtype=torch_npu.float8_e8m0fnu,
+            **self._grouped_weight_scaling(layer, "w13_weight", self.packed_gate_up_projection),
         )[0]
         dispose_tensor(mlp_compute_input.hidden_states)
         return hidden_states
@@ -833,7 +855,6 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         return torch_npu.npu_grouped_matmul(
             x=[hidden_states],
             weight=self._get_weights(layer, "w2_weight"),
-            scale=self._get_weights(layer, "w2_weight_scale"),
             bias=None,
             per_token_scale=[act_out_scale],
             split_item=2,
@@ -841,10 +862,8 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
             group_type=0,
             group_list=mlp_compute_input.group_list,
             output_dtype=output_dtype,
-            scale_dtype=torch_npu.float8_e8m0fnu,
             per_token_scale_dtype=torch_npu.float8_e8m0fnu,
-            x_dtype=None,
-            weight_dtype=None,
+            **self._grouped_weight_scaling(layer, "w2_weight", self.packed_down_projection),
         )[0]
 
 
