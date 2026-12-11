@@ -879,7 +879,9 @@ class AscendSharedExperts:
         down_input: LinearInput,
         routed_output: PendingRoutedOutput | None = None,
     ):
-        shared_out, _ = self.layer.down_proj(down_input)  # type: ignore
+        shared_out = _shared_lazy_mxfp8_linear(self.layer.down_proj, down_input) if isinstance(down_input, torch.Tensor) else None
+        if shared_out is None:
+            shared_out, _ = self.layer.down_proj(down_input)  # type: ignore
         return self._apply_output_gate(
             hidden_states, shared_out, **({"routed_output": routed_output} if routed_output is not None else {})
         )

@@ -79,7 +79,12 @@ from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from .attention_dispatch import build_qsa_request_plan, dispatch_qsa_attention
 from .capabilities import use_qsa_hotpath
 from .gbsa import GBSA_PAGE_SIZE, qsa_gbsa_attention
-from .lightning_indexer import QSAIndexerMetadataProtocol, qsa_select_paged_tokens_lightning_v2
+from .lightning_indexer import (
+    QSAIndexerMetadataProtocol,
+    qsa_select_paged_tokens_lightning_v2,
+    qsa_select_single_tail_lightning_v2,
+    qsa_store_kv_rows_2d,
+)
 from .qsa_projection_quant import (
     can_fuse_qsa_mxfp8_qkv_indexer_projection,
     can_fuse_qsa_qkv_indexer_projection,
@@ -1474,6 +1479,112 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         if result is None:
             result, _ = self.o_proj(gated)
         return result
+
+    def forward_prefill_kv_and_tail(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """Exact final-layer prefill: update full KV caches, compute attention only for the last token."""
+        if (
+            torch.compiler.is_compiling()
+            or not self.attn_output_gate
+            or not use_qsa_hotpath()
+            or not self.fuse_indexer_projection
+            or hidden_states.device.type != "npu"
+            or hidden_states.ndim != 2
+            or hidden_states.shape[0] < 512
+            or self.indexer.skip_topk
+            or not can_share_qsa_quant_input(hidden_states)
+        ):
+            return None
+        metadata = get_forward_context().attn_metadata
+        if isinstance(metadata, list):
+            metadata = metadata[0]
+        if not isinstance(metadata, dict) or not _qsa_cache_is_bound(self.kv_cache):
+            return None
+        main_metadata = metadata.get(self.layer_name)
+        side_metadata = metadata.get(self.indexer.raw_key_cache.prefix)
+        compressed_metadata = metadata.get(self.indexer.compressed_key_cache.prefix)
+        if main_metadata is None or side_metadata is None or compressed_metadata is None:
+            return None
+        rows = hidden_states.shape[0]
+        if (
+            getattr(side_metadata, "pcp_context", None) is not None
+            or main_metadata.num_actual_tokens != rows
+            or side_metadata.num_actual_tokens != rows
+            or compressed_metadata.num_actual_tokens != rows
+            or int(getattr(compressed_metadata, "num_prefills", 0)) != 1
+            or int(getattr(compressed_metadata, "num_decodes", 0)) != 0
+            or side_metadata.query_start_loc.numel() != 2
+            or compressed_metadata.seq_lens.shape[0] != 1
+        ):
+            return None
+
+        wait_for_kv_layer_from_connector(self.layer_name)
+        fused_projection, _ = self.qkv_proj(hidden_states)
+        gate = hidden_states.new_empty((rows, self.num_heads, self.head_dim))
+        q, main_kv_payload, projected_index_query, projected_index_key, _ = self._project_qkv_indexer_gate(
+            fused_projection, positions, gate, None
+        )
+        main_key_cache, main_value_cache = (_qsa_cache_store_view(cache) for cache in self.kv_cache)
+        fused_key_cache = canonicalize_singleton_dim_strides(main_key_cache)
+        fused_value_cache = canonicalize_singleton_dim_strides(main_value_cache)
+        k_rows = main_kv_payload[:, 0].reshape(rows, -1)
+        v_rows = main_kv_payload[:, 1].reshape(rows, -1)
+        slots = main_metadata.slot_mapping.reshape(-1)
+        if not qsa_store_kv_rows_2d(k_rows, v_rows, fused_key_cache, fused_value_cache, slots, rows):
+            self.impl.do_kv_cache_update(
+                self,
+                k_rows.view(rows, self.num_kv_heads, self.head_dim),
+                v_rows.view(rows, self.num_kv_heads, self.head_dim),
+                self.kv_cache,
+                main_metadata.slot_mapping,
+            )
+        self.indexer._update_and_compress(
+            projected_index_key[:rows],
+            positions[..., :rows],
+            side_metadata,
+            compressed_metadata,
+        )
+
+        # Compute exact sparse attention + output projection for the final token only.
+        tail_idx = rows - 1
+        q_tail = q.view(rows, self.num_heads, self.head_dim)[tail_idx : rows].contiguous()
+        idx_q_tail = projected_index_query[tail_idx:rows].contiguous()
+        gate_tail = gate[tail_idx:rows].contiguous().view(1, -1)
+        selected_1 = qsa_select_single_tail_lightning_v2(
+            idx_q_tail,
+            self.indexer.compressed_key_cache.kv_cache,
+            compressed_metadata,
+            self.indexer.token_topk,
+            self.indexer.compress_ratio,
+            self.topk_indices_buffer[:1],
+            tail_idx,
+        )
+        packed_width = self.indexer.token_topk // self.indexer.compress_ratio + self.indexer.compress_ratio - 1
+        compact_indices_1 = selected_1[:, :packed_width]
+        key_cache, value_cache = (canonicalize_singleton_dim_strides(c) for c in self.kv_cache)
+        out_tail = hidden_states.new_empty((1, self.num_heads, self.head_dim))
+        with attention_transfer_window():
+            qsa_gbsa_attention(
+                q_tail,
+                key_cache,
+                value_cache,
+                compact_indices_1,
+                main_metadata.block_table[:1],
+                side_metadata.token_to_req[tail_idx:rows],
+                side_metadata.logical_positions[tail_idx:rows],
+                side_metadata.seq_lens[:1],
+                out_tail,
+                query_start_loc=None,
+                max_query_len=1,
+                prepared_metadata=None,
+            )
+        maybe_save_kv_layer_to_connector(self.layer_name, list(self.kv_cache))
+        gated_tail = out_tail.view(1, -1) * torch.sigmoid(gate_tail)
+        attn_out_tail, _ = self.o_proj(gated_tail)
+        return attn_out_tail
 
     def _main_fused_norm_rope_eligible(
         self,

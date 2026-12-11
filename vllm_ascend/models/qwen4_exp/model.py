@@ -209,6 +209,85 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
                 {**intermediate_tensors.tensors, "hidden_states": sp_shard(hidden_states)}
             )
 
+        if (
+            not torch.compiler.is_compiling()
+            and pp_group.is_first_rank
+            and pp_group.is_last_rank
+            and not self.use_hc_sequence_parallel
+            and self._mtp_hidden_buffer is None
+            and kwargs.get("deepstack_input_embeds") is None
+            and positions.shape[-1] >= 512
+            and self.end_layer > self.start_layer
+        ):
+            last_layer_idx = self.end_layer - 1
+            last_layer = self.layers[last_layer_idx]
+            if (
+                hasattr(last_layer, "self_attn")
+                and hasattr(last_layer.self_attn, "forward_prefill_kv_and_tail")
+                and getattr(last_layer, "ple", None) is None
+                and self.hyper_connection_mixer is not None
+            ):
+                if inputs_embeds is not None:
+                    hidden_states = inputs_embeds
+                else:
+                    if input_ids is None:
+                        raise ValueError("input_ids or inputs_embeds is required")
+                    hidden_states = self.embed_input_ids(input_ids)
+                hidden_states = hidden_states.repeat(1, self.config.hc_count)
+                full_num_tokens = positions.shape[-1]
+                query_start_loc = kwargs.get("query_start_loc")
+                ngram_context = kwargs.get("ngram_context")
+                block_output = None
+                injection = None
+                for layer_idx in range(self.start_layer, last_layer_idx):
+                    layer = self.layers[layer_idx]
+                    hidden_states, block_output, injection = layer(
+                        hidden_states=hidden_states,
+                        prev_block_output=block_output,
+                        prev_injection=injection,
+                        positions=positions,
+                        input_ids=input_ids,
+                        query_start_loc=query_start_loc,
+                        ngram_context=ngram_context,
+                    )
+                attn_hc = last_layer.attn_hyper_connection
+                if block_output is not None and injection is not None:
+                    hidden_states, block_input, injection = attn_hc.combine_and_mix(
+                        hidden_states, block_output, injection
+                    )
+                else:
+                    hidden_states, block_input, injection = attn_hc.mix(hidden_states)
+                attn_out_tail = last_layer.self_attn.forward_prefill_kv_and_tail(
+                    positions=positions,
+                    hidden_states=block_input,
+                )
+                if attn_out_tail is not None:
+                    h_tail = hidden_states[-1:].contiguous()
+                    inj_tail = injection[-1:].contiguous()
+                    h_tail, mlp_in_tail, mlp_inj_tail = last_layer.mlp_hyper_connection.combine_and_mix(
+                        h_tail, attn_out_tail, inj_tail
+                    )
+                    mlp_out_tail = last_layer.mlp(mlp_in_tail)
+                    _, sample_tail, _ = self.hyper_connection_mixer.combine_and_mix(
+                        h_tail, mlp_out_tail, mlp_inj_tail
+                    )
+                    sample_hidden_states = torch.zeros(
+                        (full_num_tokens, self.config.hidden_size),
+                        dtype=sample_tail.dtype,
+                        device=sample_tail.device,
+                    )
+                    sample_hidden_states[-1:] = sample_tail
+                    return sample_hidden_states
+                attn_out = last_layer.self_attn(hidden_states=block_input, positions=positions)
+                hidden_states, mlp_in, injection = last_layer.mlp_hyper_connection.combine_and_mix(
+                    hidden_states, attn_out, injection
+                )
+                mlp_out = last_layer.mlp(mlp_in)
+                _, sample_hidden_states, _ = self.hyper_connection_mixer.combine_and_mix(
+                    hidden_states, mlp_out, injection
+                )
+                return sample_hidden_states
+
         output = super().forward(
             input_ids,
             positions,

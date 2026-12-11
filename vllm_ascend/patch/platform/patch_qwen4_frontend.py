@@ -50,8 +50,8 @@ def apply_qwen4_frontend_patch() -> None:
     if _QWEN4_FRONTEND_MODE not in TokenizerRegistry.tokenizers:
         TokenizerRegistry.register(
             _QWEN4_FRONTEND_MODE,
-            "vllm.tokenizers.hf",
-            "CachedHfTokenizer",
+            _QWEN4_FRONTEND_MODULE,
+            "Qwen4CachedHfTokenizer",
         )
 
     if _QWEN4_FRONTEND_MODE not in RENDERER_REGISTRY.renderers:

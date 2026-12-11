@@ -15,7 +15,7 @@ import dataclasses
 import functools
 from typing import TYPE_CHECKING, Any, cast
 
-from transformers import PreTrainedTokenizerBase
+from transformers import BatchEncoding, PreTrainedTokenizerBase
 from vllm.config import VllmConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.parser.engine.adapters import make_adapters
@@ -34,7 +34,7 @@ from vllm.renderers.chat_utils import (
 from vllm.renderers.inputs import DictPrompt
 from vllm.renderers.inputs.preprocess import parse_dec_only_prompt
 from vllm.renderers.params import ChatParams
-from vllm.tokenizers.hf import HfTokenizer, ThreadSafeHFTokenizerMixin
+from vllm.tokenizers.hf import CachedHfTokenizer, HfTokenizer, ThreadSafeHFTokenizerMixin
 from vllm.utils.async_utils import make_async
 from vllm.utils.func_utils import supports_kw
 
@@ -246,6 +246,8 @@ class Qwen4Renderer(_BaseQwen4Renderer[HfTokenizer]):  # type: ignore[misc]
         _server_owned_chat_template_kwargs = HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
 
     def __init__(self, config: VllmConfig, tokenizer: HfTokenizer | None) -> None:
+        if tokenizer is not None:
+            tokenizer = _wrap_fast_qwen4_tokenizer(tokenizer)
         super().__init__(config, tokenizer)
         self._apply_chat_template_async = make_async(self._apply_chat_template, executor=self._executor)
 
@@ -393,7 +395,151 @@ class Qwen4EngineToolParser(Qwen4ParserToolAdapter):  # type: ignore[valid-type,
     structural_tag_model = "qwen_3_coder"
 
 
+def _parallel_tiktoken_encode(
+    text: str,
+    enc: Any,
+    *,
+    allow_special: bool = True,
+    num_threads: int = 24,
+) -> list[int]:
+    """Bit-exact parallel Rust tiktoken encoding for long Qwen4 prompts.
+
+    Qwen4's regex pre-tokenizer pattern never merges tokens across:
+      1) immediately after ``\\n`` when followed by an alphanumeric character;
+      2) immediately before ``' '`` when preceded and followed by alphabetic characters.
+    Splitting only at these exact boundaries lets tiktoken's GIL-free Rust
+    ``encode_batch`` parallelize BPE across CPU cores with 0 token diffs.
+    """
+    n = len(text)
+    allowed: Any = "all" if allow_special else set()
+    if n < 16384 or not hasattr(enc, "encode_batch"):
+        return enc.encode(text, allowed_special=allowed, disallowed_special=())
+    step = max(8192, n // num_threads)
+    cuts = [0]
+    pos = step
+    while pos < n - 4096:
+        found = -1
+        limit = min(n - 2, pos + 8192)
+        idx = text.find("\n", pos, limit)
+        while idx != -1:
+            if text[idx + 1].isalnum():
+                found = idx + 1
+                break
+            idx = text.find("\n", idx + 1, limit)
+        if found == -1:
+            idx = text.find(" ", pos, limit)
+            while idx != -1:
+                if idx > 0 and text[idx - 1].isalpha() and text[idx + 1].isalpha():
+                    found = idx
+                    break
+                idx = text.find(" ", idx + 1, limit)
+        if found != -1 and found > cuts[-1]:
+            cuts.append(found)
+            pos = found + step
+        else:
+            pos += step
+    cuts.append(n)
+    if len(cuts) <= 2:
+        return enc.encode(text, allowed_special=allowed, disallowed_special=())
+    chunks = [text[cuts[i] : cuts[i + 1]] for i in range(len(cuts) - 1)]
+    parts = enc.encode_batch(
+        chunks,
+        num_threads=min(num_threads, len(chunks)),
+        allowed_special=allowed,
+        disallowed_special=(),
+    )
+    out: list[int] = []
+    for part in parts:
+        out.extend(part)
+    return out
+
+
+def _can_use_fast_qwen4_tiktoken(tokenizer: Any, text: Any, kwargs: dict[str, Any]) -> bool:
+    if not isinstance(text, str):
+        return False
+    enc = getattr(tokenizer, "model", None)
+    if enc is None or not hasattr(enc, "encode"):
+        return False
+    if kwargs.get("text_pair") is not None:
+        return False
+    if kwargs.get("padding") not in (None, False, "do_not_pad"):
+        return False
+    if kwargs.get("return_tensors") is not None:
+        return False
+    if kwargs.get("return_offsets_mapping"):
+        return False
+    if kwargs.get("return_token_type_ids"):
+        return False
+    if kwargs.get("return_overflowing_tokens"):
+        return False
+    if kwargs.get("return_special_tokens_mask"):
+        return False
+    if kwargs.get("return_length"):
+        return False
+    if kwargs.get("split_special_tokens"):
+        return False
+    if kwargs.get("stride"):
+        return False
+    trunc = kwargs.get("truncation")
+    if trunc not in (None, False, True, "longest_first", "only_first", "do_not_truncate"):
+        return False
+    return True
+
+
+def _apply_qwen4_fast_encode(tokenizer: Any, text: str, kwargs: dict[str, Any]) -> list[int]:
+    allow_special = bool(kwargs.get("allow_special_tokens", True))
+    ids = _parallel_tiktoken_encode(text, tokenizer.model, allow_special=allow_special)
+    trunc = kwargs.get("truncation")
+    max_length = kwargs.get("max_length")
+    if trunc and trunc != "do_not_truncate" and max_length is not None and len(ids) > max_length:
+        if getattr(tokenizer, "truncation_side", "right") == "left":
+            ids = ids[-max_length:]
+        else:
+            ids = ids[:max_length]
+    return ids
+
+
+def _wrap_fast_qwen4_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
+    if not hasattr(getattr(tokenizer, "model", None), "encode"):
+        return tokenizer
+    base_cls = tokenizer.__class__
+    if getattr(base_cls, "_vllm_ascend_fast_qwen4_tiktoken", False):
+        return tokenizer
+
+    class FastQwen4CachedTokenizer(base_cls):  # type: ignore[valid-type, misc]
+        _vllm_ascend_fast_qwen4_tiktoken = True
+
+        def encode(self, text: Any, *args: Any, **kwargs: Any) -> Any:
+            if not args and _can_use_fast_qwen4_tiktoken(self, text, kwargs):
+                return _apply_qwen4_fast_encode(self, text, kwargs)
+            return super().encode(text, *args, **kwargs)
+
+        def __call__(self, text: Any = None, *args: Any, **kwargs: Any) -> Any:
+            if (
+                not args
+                and _can_use_fast_qwen4_tiktoken(self, text, kwargs)
+                and not kwargs.get("return_attention_mask")
+            ):
+                ids = _apply_qwen4_fast_encode(self, text, kwargs)
+                return BatchEncoding({"input_ids": ids})
+            return super().__call__(text, *args, **kwargs)
+
+    FastQwen4CachedTokenizer.__name__ = f"Fast{base_cls.__name__}"
+    tokenizer.__class__ = FastQwen4CachedTokenizer
+    return tokenizer
+
+
+class Qwen4CachedHfTokenizer(CachedHfTokenizer):
+    """CachedHfTokenizer wrapper using parallel Rust tiktoken for Qwen4 prompts."""
+
+    @classmethod
+    def from_pretrained(cls, *args: Any, **kwargs: Any) -> HfTokenizer:
+        tokenizer = super().from_pretrained(*args, **kwargs)
+        return _wrap_fast_qwen4_tokenizer(tokenizer)
+
+
 __all__ = [
+    "Qwen4CachedHfTokenizer",
     "Qwen4EngineToolParser",
     "Qwen4Parser",
     "Qwen4ParserReasoningAdapter",

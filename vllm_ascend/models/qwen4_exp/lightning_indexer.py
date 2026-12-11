@@ -126,6 +126,137 @@ def _g8_sorted_union_2d_kernel(
     tl.store(ebase + 3, m3, mask=cm_out)
 
 
+def qsa_store_kv_rows_2d(
+    k_rows: torch.Tensor,
+    v_rows: torch.Tensor,
+    main_key_cache: torch.Tensor,
+    main_value_cache: torch.Tensor,
+    slots: torch.Tensor,
+    rows: int,
+) -> bool:
+    """Store [rows, kv_width] K and V into paged caches via the 2D Triton kernel."""
+    if (
+        k_rows.ndim != 2
+        or v_rows.shape != k_rows.shape
+        or k_rows.shape[0] < rows
+        or slots.shape[0] < rows
+        or main_key_cache.ndim != 4
+        or main_value_cache.shape != main_key_cache.shape
+        or main_key_cache.shape[2] != 1
+        or k_rows.shape[1] != main_key_cache.shape[3]
+        or k_rows.stride(1) != 1
+        or v_rows.stride(1) != 1
+        or main_key_cache.stride(3) != 1
+        or main_value_cache.stride(3) != 1
+        or k_rows.dtype != main_key_cache.dtype
+        or v_rows.dtype != main_value_cache.dtype
+    ):
+        return False
+    kv_width = k_rows.shape[1]
+    block_d = triton.next_power_of_2(kv_width)
+    block_r = 8 if block_d >= 512 else 16
+    _store_qsa_kv_2d_kernel[(triton.cdiv(rows, block_r),)](
+        k_rows,
+        v_rows,
+        main_key_cache,
+        main_value_cache,
+        slots,
+        rows,
+        main_key_cache.shape[0],
+        k_rows.stride(0),
+        v_rows.stride(0),
+        main_key_cache.stride(0),
+        main_key_cache.stride(1),
+        main_value_cache.stride(0),
+        main_value_cache.stride(1),
+        PAGE_SIZE=main_key_cache.shape[1],
+        BLOCK_R=block_r,
+        KV_WIDTH=kv_width,
+        BLOCK_D=block_d,
+    )
+    return True
+
+
+def qsa_select_single_tail_lightning_v2(
+    query_tail: torch.Tensor,
+    compressed_key_cache: torch.Tensor,
+    attn_metadata: QSAIndexerMetadataProtocol,
+    token_topk: int,
+    compress_ratio: int,
+    out_1: torch.Tensor,
+    tail_row_idx: int,
+) -> torch.Tensor:
+    """Run exact single-token LightningIndexerV2 selection for the final row of a prefill chunk."""
+    import cann_ops_transformer  # noqa: F401
+
+    compressed_key_cache = canonicalize_singleton_dim_strides(compressed_key_cache)
+    lengths = attn_metadata.seq_lens[:1]
+    compressed_lengths = getattr(attn_metadata, "qsa_compressed_lengths", None)
+    residual_lengths = getattr(attn_metadata, "qsa_residual_lengths", None)
+    weights = getattr(attn_metadata, "qsa_score_weights", None)
+    cu_seqlens_ref = getattr(attn_metadata, "qsa_cu_seqlens_q", None)
+    cu_dtype = cu_seqlens_ref.dtype if cu_seqlens_ref is not None else attn_metadata.query_start_loc.dtype
+    cu_key = (1, cu_dtype, query_tail.device.index or 0)
+    cu_q_1 = _LI_CU_Q_CACHE.get(cu_key)
+    if cu_q_1 is None:
+        cu_q_1 = torch.tensor([0, 1], dtype=cu_dtype, device=query_tail.device)
+        _LI_CU_Q_CACHE[cu_key] = cu_q_1
+    if (
+        compressed_lengths is None
+        or residual_lengths is None
+        or weights is None
+        or weights.shape[1] < query_tail.shape[1]
+    ):
+        weights_1, _, compressed_1, residual_1 = prepare_qsa_lightning_v2_inputs(
+            query_tail, lengths, cu_q_1, compress_ratio
+        )
+    else:
+        compressed_1 = compressed_lengths[:1]
+        residual_1 = residual_lengths[:1]
+        weights_1 = weights[:1, : query_tail.shape[1]].contiguous()
+    block_topk = token_topk // compress_ratio
+    common = dict(
+        cu_seqlens_q=cu_q_1,
+        seqused_k=compressed_1,
+        cmp_residual_k=residual_1,
+        layout_q="TND",
+        layout_k="PA_BBND",
+        mask_mode=3,
+        cmp_ratio=compress_ratio,
+    )
+    meta_1 = torch.ops.cann_ops_transformer.lightning_indexer_metadata(
+        query_tail.shape[1],
+        1,
+        _HEAD_DIM,
+        block_topk,
+        batch_size=1,
+        **common,
+    )
+    groups_1, _ = torch.ops.cann_ops_transformer.lightning_indexer(
+        query_tail,
+        compressed_key_cache,
+        weights_1,
+        block_topk,
+        block_table=attn_metadata.block_table[:1],
+        metadata=meta_1,
+        return_value=0,
+        **common,
+    )
+    _G8_COMPACT_WIDTH.pop((out_1.data_ptr(), 1), None)
+    _G8_PREBUILT_UNION.pop((out_1.data_ptr(), 1), None)
+    packed_width = token_topk // compress_ratio + compress_ratio - 1
+    pack_qsa_group_indices_npu(
+        groups_1.squeeze(1),
+        attn_metadata.logical_positions[tail_row_idx : tail_row_idx + 1],
+        lengths,
+        attn_metadata.token_to_req[tail_row_idx : tail_row_idx + 1],
+        compress_ratio,
+        token_topk,
+        out_1[:1, :packed_width],
+    )
+    return out_1
+
+
 class QSAIndexerMetadataProtocol(Protocol):
     """Metadata fields consumed by the Ascend sparse QSA implementation."""
 

@@ -117,13 +117,16 @@ def _gdn_lazy_mxfp8_linear(linear_layer: nn.Module, x: torch.Tensor) -> torch.Te
 
 
 def _gdn_lazy_mxfp8_split_qkv_z(
-    linear_layer: nn.Module, x: torch.Tensor, qkv_width: int
-) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Use Ascend 950DT MXFP8 QuantBatchMatmulV3 to produce contiguous QKV and Z directly.
+    linear_layer: nn.Module,
+    x: torch.Tensor,
+    qkv_width: int,
+    ba_layer: nn.Module | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None:
+    """Use Ascend 950DT MXFP8 QuantBatchMatmulV3 to produce contiguous QKV, Z (and optional BA).
 
-    Sharing the single dynamic MXFP8 activation quantization between ``weight[:qkv_width]``
-    and ``weight[qkv_width:]`` matches the packed ``in_proj_qkvz`` output bit-for-bit while
-    eliminating the ``fused_gdn_prepare`` copy and giving ``layernorm_gated`` a contiguous Z.
+    Sharing the single dynamic MXFP8 activation quantization between ``weight[:qkv_width]``,
+    ``weight[qkv_width:]``, and optional ``in_proj_ba`` eliminates redundant activation
+    quantization and ``fused_gdn_prepare`` copies while keeping contiguous layouts.
     """
     if (
         torch.compiler.is_compiling()
@@ -192,7 +195,48 @@ def _gdn_lazy_mxfp8_split_qkv_z(
         output_dtype=x.dtype,
         group_sizes=[1, 1, 32],
     )
-    return mixed_qkv, z_flat
+    ba_out: torch.Tensor | None = None
+    if (
+        ba_layer is not None
+        and getattr(ba_layer, "tp_size", 1) == 1
+        and getattr(ba_layer, "bias", None) is None
+    ):
+        w_ba = getattr(ba_layer, "weight", None)
+        if (
+            isinstance(w_ba, torch.Tensor)
+            and w_ba.ndim == 2
+            and w_ba.dtype == torch.bfloat16
+            and w_ba.device == x.device
+            and w_ba.shape[0] % 32 == 0
+            and w_ba.shape[1] == x.shape[1]
+        ):
+            ba_key = id(w_ba)
+            ba_cached = _GDN_LAZY_MXFP8_CACHE.get(ba_key)
+            ba_ptr = w_ba.data_ptr()
+            ba_shape = tuple(w_ba.shape)
+            if ba_cached is None or ba_cached[0] != ba_ptr or ba_cached[1] != ba_shape:
+                wb_det = w_ba.detach()
+                if torch_npu.get_npu_format(wb_det) != 2:
+                    wb_det = torch_npu.npu_format_cast(wb_det, 2)
+                wqb, wsb = torch_npu.npu_dynamic_mx_quant(wb_det.contiguous(), dst_type=torch.float8_e4m3fn)
+                wqb_nz = torch_npu.npu_format_cast(
+                    wqb.transpose(0, 1).contiguous(), 29, customize_dtype=torch.float8_e4m3fn
+                )
+                wsb_t = wsb.transpose(0, 1).contiguous()
+                _GDN_LAZY_MXFP8_CACHE[ba_key] = (ba_ptr, ba_shape, wqb_nz, wsb_t)
+            else:
+                _, _, wqb_nz, wsb_t = ba_cached
+            ba_out = torch_npu.npu_quant_matmul(
+                qx,
+                wqb_nz,
+                wsb_t,
+                scale_dtype=torch_npu.float8_e8m0fnu,
+                pertoken_scale=xs,
+                pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
+                output_dtype=x.dtype,
+                group_sizes=[1, 1, 32],
+            )
+    return mixed_qkv, z_flat, ba_out
 
 
 def _gdn_ba_stream() -> torch.npu.Stream:
@@ -724,13 +768,14 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 # lazy module-global _GDN_BA_STREAM during short eager decode/check calls.
                 qkv_width = (self.key_dim * 2 + self.value_dim) // self.tp_size
                 split_qkv_z = (
-                    _gdn_lazy_mxfp8_split_qkv_z(self.in_proj_qkvz, hidden_states, qkv_width)
+                    _gdn_lazy_mxfp8_split_qkv_z(self.in_proj_qkvz, hidden_states, qkv_width, self.in_proj_ba)
                     if pcp_group is None
                     else None
                 )
                 if split_qkv_z is not None:
-                    mixed_qkv, z_flat = split_qkv_z
-                    ba, _ = self.in_proj_ba(hidden_states)
+                    mixed_qkv, z_flat, ba = split_qkv_z
+                    if ba is None:
+                        ba, _ = self.in_proj_ba(hidden_states)
                     num_tokens = mixed_qkv.size(0)
                     z = z_flat.reshape(num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim)
                     if not hasattr(self, "split_ba") and ba.ndim == 2 and ba.stride(1) == 1:
