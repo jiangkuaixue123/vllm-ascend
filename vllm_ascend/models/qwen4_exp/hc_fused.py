@@ -179,16 +179,22 @@ class AscendTextGatedResidual(GatedResidual):
         return True
 
     def _can_mix_textgr_nz(self, hidden_states: torch.Tensor) -> bool:
+        if (
+            self._textgr_gamma is None
+            or self._textgr_up is None
+            or hidden_states.device != self._textgr_gamma.device
+            or hidden_states.dtype != torch.bfloat16
+            or hidden_states.ndim != 2
+            or hidden_states.shape[1] != self.hyper_hidden_size
+            or hidden_states.shape[0] <= 0
+            or hidden_states.stride(-1) != 1
+        ):
+            return False
+        if hidden_states.shape[0] > _HC_DECOMPOSED_MAX_ROWS:
+            return True
         return (
-            self._textgr_gamma is not None
-            and self._textgr_nz_down is not None
+            self._textgr_nz_down is not None
             and self._textgr_nz_up is not None
-            and hidden_states.device == self._textgr_gamma.device
-            and hidden_states.dtype == torch.bfloat16
-            and hidden_states.ndim == 2
-            and hidden_states.shape[1] == self.hyper_hidden_size
-            and 0 < hidden_states.shape[0] <= _HC_DECOMPOSED_MAX_ROWS
-            and hidden_states.stride(-1) == 1
             and _hc_decomposed_scope_active()
         )
 
@@ -249,7 +255,8 @@ class AscendTextGatedResidual(GatedResidual):
         if self._textgr_gamma is None:
             raise RuntimeError("Prepare HC weights after checkpoint loading, before requests")
         if self._can_mix_textgr_nz(hidden_states):
-            return self.mix_textgr_decomposed(hidden_states, use_nz=True, fuse_down_activation=True)
+            use_nz = self._textgr_nz_down is not None and self._textgr_nz_up is not None
+            return self.mix_textgr_decomposed(hidden_states, use_nz=use_nz, fuse_down_activation=True)
         down = self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down
         if self.use_combine:
             merged = down.weight.detach()
@@ -276,16 +283,28 @@ class AscendTextGatedResidual(GatedResidual):
         if not getattr(self, "_textgr_enabled", True):
             return super().combine_and_mix(hidden_states, prev_block_output, prev_injection)
         if self._can_mix_textgr_nz(hidden_states):
-            combine_norm = _hc_combine_final_norm_segmented if hidden_states.shape[0] >= 80 else _hc_combine_final_norm
-            combined, normalized = combine_norm(
-                hidden_states,
-                prev_block_output,
-                prev_injection,
-                self._textgr_gamma,
-                self.config.rms_norm_eps,
-                self.hc_count,
-            )
-            return self.mix_textgr_decomposed(combined, use_nz=True, normalized=normalized, fuse_down_activation=True)
+            use_nz = self._textgr_nz_down is not None and self._textgr_nz_up is not None
+            if hidden_states.shape[0] >= 80:
+                streams = 4 if hidden_states.shape[0] > _HC_DECOMPOSED_MAX_ROWS and self.hc_count >= 4 else 2
+                combined, normalized = _hc_combine_final_norm_segmented(
+                    hidden_states,
+                    prev_block_output,
+                    prev_injection,
+                    self._textgr_gamma,
+                    self.config.rms_norm_eps,
+                    self.hc_count,
+                    streams_per_program=streams,
+                )
+            else:
+                combined, normalized = _hc_combine_final_norm(
+                    hidden_states,
+                    prev_block_output,
+                    prev_injection,
+                    self._textgr_gamma,
+                    self.config.rms_norm_eps,
+                    self.hc_count,
+                )
+            return self.mix_textgr_decomposed(combined, use_nz=use_nz, normalized=normalized, fuse_down_activation=True)
         hidden_states = self.combine(hidden_states, prev_block_output, prev_injection)
         return self.mix(hidden_states)
 
