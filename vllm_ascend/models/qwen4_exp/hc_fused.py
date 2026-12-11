@@ -49,6 +49,79 @@ def _in_aclgraph_capture_or_warmup() -> bool:
 
 
 _HC_DECOMPOSED_MAX_ROWS = 256
+_HC_LAZY_NZ_CACHE: dict[int, tuple[int, tuple[int, ...], torch.Tensor]] = {}
+_HC_LAZY_MXFP8_CACHE: dict[int, tuple[int, tuple[int, ...], torch.Tensor, torch.Tensor]] = {}
+
+
+def _hc_aligned_nz_weight(weight: torch.Tensor) -> torch.Tensor:
+    """Pad N to a multiple of 16 and lazily cast HC BF16 weights to FRACTAL_NZ."""
+    if weight.device.type != "npu" or weight.dtype != torch.bfloat16 or weight.ndim != 2:
+        return weight
+    w_id = id(weight)
+    w_ptr = weight.data_ptr()
+    w_shape = tuple(weight.shape)
+    cached = _HC_LAZY_NZ_CACHE.get(w_id)
+    if cached is not None and cached[0] == w_ptr and cached[1] == w_shape:
+        return cached[2]
+    import torch_npu
+
+    w = weight.detach()
+    pad_n = (16 - (w.shape[0] % 16)) % 16
+    if pad_n:
+        w = F.pad(w, (0, 0, 0, pad_n))
+    w = w.contiguous()
+    if w.shape[0] % 16 == 0 and w.shape[1] % 16 == 0:
+        try:
+            w = torch_npu.npu_format_cast(w, ACL_FORMAT_FRACTAL_NZ)
+        except RuntimeError:
+            pass
+    _HC_LAZY_NZ_CACHE[w_id] = (w_ptr, w_shape, w)
+    return w
+
+
+def _hc_lazy_mxfp8_linear(weight: torch.Tensor, x: torch.Tensor) -> torch.Tensor | None:
+    """Use Ascend 950DT MXFP8 QuantBatchMatmulV3 for large eager prefill HC up projection."""
+    if (
+        torch.compiler.is_compiling()
+        or x.ndim != 2
+        or x.shape[0] < 512
+        or x.dtype != torch.bfloat16
+        or x.device.type != "npu"
+        or weight.ndim != 2
+        or weight.dtype != torch.bfloat16
+        or weight.device != x.device
+        or weight.shape[0] % 32 != 0
+        or weight.shape[1] % 64 != 0
+        or weight.shape[1] != x.shape[1]
+    ):
+        return None
+    import torch_npu
+
+    w_id = id(weight)
+    w_ptr = weight.data_ptr()
+    w_shape = tuple(weight.shape)
+    cached = _HC_LAZY_MXFP8_CACHE.get(w_id)
+    if cached is None or cached[0] != w_ptr or cached[1] != w_shape:
+        w_det = weight.detach()
+        if torch_npu.get_npu_format(w_det) != 2:
+            w_det = torch_npu.npu_format_cast(w_det, 2)
+        wq, ws = torch_npu.npu_dynamic_mx_quant(w_det.contiguous(), dst_type=torch.float8_e4m3fn)
+        w_nz = torch_npu.npu_format_cast(wq.transpose(0, 1).contiguous(), 29, customize_dtype=torch.float8_e4m3fn)
+        ws_t = ws.transpose(0, 1).contiguous()
+        _HC_LAZY_MXFP8_CACHE[w_id] = (w_ptr, w_shape, w_nz, ws_t)
+    else:
+        _, _, w_nz, ws_t = cached
+    qx, xs = torch_npu.npu_dynamic_mx_quant(x.contiguous(), dst_type=torch.float8_e4m3fn)
+    return torch_npu.npu_quant_matmul(
+        qx,
+        w_nz,
+        ws_t,
+        scale_dtype=torch_npu.float8_e8m0fnu,
+        pertoken_scale=xs,
+        pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
+        output_dtype=x.dtype,
+        group_sizes=[1, 1, 32],
+    )
 
 
 def _hc_decomposed_scope_active() -> bool:
@@ -72,6 +145,8 @@ def _textgr_decomposed_mix(
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Run TextGR's projections and gates on an already-normalized input."""
     direct_npu = normalized.device.type == "npu" and not torch.compiler.is_compiling()
+    if direct_npu and normalized.shape[0] > _HC_DECOMPOSED_MAX_ROWS:
+        down = _hc_aligned_nz_weight(down)
     down_output = F.linear(normalized, down)
     injection = None
     if use_combine and fuse_down_activation:
@@ -79,7 +154,9 @@ def _textgr_decomposed_mix(
     else:
         silu_fn = _hc_silu if direct_npu else hc_silu
         activated = silu_fn(down_output[:, :lowrank], hc_count)
-    gate = F.linear(activated, up)
+    gate = _hc_lazy_mxfp8_linear(up, activated) if direct_npu else None
+    if gate is None:
+        gate = F.linear(activated, up)
     mix_fn = _hc_gate_mix if direct_npu else hc_gate_mix
     mixed = mix_fn(normalized, gate, hc_count)
     if use_combine and not fuse_down_activation:

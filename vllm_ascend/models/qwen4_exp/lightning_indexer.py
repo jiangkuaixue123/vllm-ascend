@@ -17,6 +17,8 @@ from vllm_ascend.ops.triton.qwen4_exp.lightning_v2_prepare import prepare_qsa_li
 from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu
 
 _HEAD_DIM = 128
+_LI_CU_Q_CACHE: dict[tuple[int, torch.dtype, int], torch.Tensor] = {}
+_G8_COMPACT_WIDTH: dict[tuple[int, int], int] = {}
 
 
 class QSAIndexerMetadataProtocol(Protocol):
@@ -154,7 +156,11 @@ def qsa_select_paged_tokens_lightning_v2(
             .contiguous()
         )
         w_for_li = weights[:q_groups_4, : query.shape[1]].contiguous()
-        cu_q_li = torch.tensor([0, q_groups_4], dtype=cu_seqlens_q.dtype, device=query.device)
+        cu_key = (q_groups_4, cu_seqlens_q.dtype, query.device.index or 0)
+        cu_q_li = _LI_CU_Q_CACHE.get(cu_key)
+        if cu_q_li is None:
+            cu_q_li = torch.tensor([0, q_groups_4], dtype=cu_seqlens_q.dtype, device=query.device)
+            _LI_CU_Q_CACHE[cu_key] = cu_q_li
         grouped_common = dict(
             cu_seqlens_q=cu_q_li,
             seqused_k=compressed_lengths,
@@ -164,7 +170,7 @@ def qsa_select_paged_tokens_lightning_v2(
             mask_mode=3,
             cmp_ratio=1,
         )
-        sel_topk = min(block_topk, 256)
+        sel_topk = min(block_topk, 255)
         grouped_meta = torch.ops.cann_ops_transformer.lightning_indexer_metadata(
             query.shape[1],
             1,
@@ -198,7 +204,10 @@ def qsa_select_paged_tokens_lightning_v2(
         else:
             groups_2d = torch.full((rows, block_topk), -1, dtype=g8.dtype, device=query.device)
             groups_2d[:, :sel_topk] = g8_masked
+        if sel_topk <= 255:
+            _G8_COMPACT_WIDTH[(out.data_ptr(), rows)] = 258
     else:
+        _G8_COMPACT_WIDTH.pop((out.data_ptr(), rows), None)
         # MRV2 prepares one schedule outside the layer loop. A caller that trims
         # the query further must regenerate it for the new boundary instead.
         metadata = getattr(attn_metadata, "qsa_lightning_v2_metadata", None)

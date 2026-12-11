@@ -189,11 +189,21 @@ def qsa_union_gbsa_attention(
     # Lazy import isolates the optional vendor package from model discovery and
     # from stock decode/graph capture. Missing support must fail visibly.
     from vllm_ascend.ops import gbsa as union_ops
+    from .lightning_indexer import _G8_COMPACT_WIDTH
 
     if block_table.shape[1] * GBSA_PAGE_SIZE > (1 << 23):
         raise ValueError("Union index encoding exceeds exact FP32 sort range")
+    width_hint = _G8_COMPACT_WIDTH.pop((compact_indices.data_ptr(), compact_indices.shape[0]), None)
+    if (
+        width_hint is not None
+        and width_hint < compact_indices.shape[1]
+        and prepared.group_row_map.shape[0] * UNION_SIZE == compact_indices.shape[0]
+    ):
+        compact_for_union = compact_indices[:, :width_hint].contiguous()
+    else:
+        compact_for_union = compact_indices
     union_inputs = build_qsa_union_inputs_from_compact(
-        compact_indices, prepared.visible_lengths, prepared.group_row_map
+        compact_for_union, prepared.visible_lengths, prepared.group_row_map
     )
     cu_q = prepared.cu_q
     selected_lengths = prepared.seq_lens

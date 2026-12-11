@@ -23,6 +23,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, cast
 
 import torch
+import torch_npu
 from torch import nn
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import get_pcp_group
@@ -119,6 +120,57 @@ UpstreamQSABackend = upstream_qsa.Qwen4ExpQSABackend  # type: ignore[attr-define
 
 QSA_INDEXER_KERNEL_BLOCK_SIZE = 512
 QSAKVCache: TypeAlias = tuple[torch.Tensor, torch.Tensor]
+_QSA_LAZY_MXFP8_CACHE: dict[int, tuple[int, tuple[int, ...], torch.Tensor, torch.Tensor]] = {}
+
+
+def _qsa_lazy_mxfp8_linear(linear_layer: nn.Module, x: torch.Tensor) -> torch.Tensor | None:
+    """Use Ascend 950DT MXFP8 QuantBatchMatmulV3 for large eager prefill BF16 o_proj."""
+    if (
+        torch.compiler.is_compiling()
+        or x.ndim != 2
+        or x.shape[0] < 512
+        or x.dtype != torch.bfloat16
+        or x.device.type != "npu"
+        or getattr(linear_layer, "tp_size", 1) != 1
+        or getattr(linear_layer, "bias", None) is not None
+    ):
+        return None
+    weight = getattr(linear_layer, "weight", None)
+    if (
+        not isinstance(weight, torch.Tensor)
+        or weight.ndim != 2
+        or weight.dtype != torch.bfloat16
+        or weight.device != x.device
+        or weight.shape[0] % 32 != 0
+        or weight.shape[1] % 64 != 0
+        or weight.shape[1] != x.shape[1]
+    ):
+        return None
+    w_id = id(weight)
+    cached = _QSA_LAZY_MXFP8_CACHE.get(w_id)
+    w_ptr = weight.data_ptr()
+    w_shape = tuple(weight.shape)
+    if cached is None or cached[0] != w_ptr or cached[1] != w_shape:
+        w_det = weight.detach()
+        if torch_npu.get_npu_format(w_det) != 2:
+            w_det = torch_npu.npu_format_cast(w_det, 2)
+        wq, ws = torch_npu.npu_dynamic_mx_quant(w_det.contiguous(), dst_type=torch.float8_e4m3fn)
+        w_nz = torch_npu.npu_format_cast(wq.transpose(0, 1).contiguous(), 29, customize_dtype=torch.float8_e4m3fn)
+        ws_t = ws.transpose(0, 1).contiguous()
+        _QSA_LAZY_MXFP8_CACHE[w_id] = (w_ptr, w_shape, w_nz, ws_t)
+    else:
+        _, _, w_nz, ws_t = cached
+    qx, xs = torch_npu.npu_dynamic_mx_quant(x.contiguous(), dst_type=torch.float8_e4m3fn)
+    return torch_npu.npu_quant_matmul(
+        qx,
+        w_nz,
+        ws_t,
+        scale_dtype=torch_npu.float8_e8m0fnu,
+        pertoken_scale=xs,
+        pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
+        output_dtype=x.dtype,
+        group_sizes=[1, 1, 32],
+    )
 
 
 def _allow_qsa_source_row_map(skip_topk: bool) -> bool:
@@ -1399,7 +1451,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             gated = flat_output
         else:
             gated = flat_output * torch.sigmoid(gate.view(rows, -1))
-        result, _ = self.o_proj(gated)
+        result = _qsa_lazy_mxfp8_linear(self.o_proj, gated)
+        if result is None:
+            result, _ = self.o_proj(gated)
         return result
 
     def _main_fused_norm_rope_eligible(
