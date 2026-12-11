@@ -85,6 +85,47 @@ def _fused_gdn_projection_prepare_rows_kernel(
     tl.store(a + row[:, None] * V_HEADS + head[None, :], a_values, ba_mask)
 
 
+@triton.jit(do_not_specialize=["tokens"])
+def _split_ba_2d_kernel(
+    ba_ptr,
+    b_ptr,
+    a_ptr,
+    tokens,
+    BA_STRIDE: tl.constexpr,
+    V_HEADS: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    r = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    h = tl.arange(0, BLOCK_H)
+    m = (r[:, None] < tokens) & (h[None, :] < V_HEADS)
+    b_val = tl.load(ba_ptr + r[:, None] * BA_STRIDE + h[None, :], mask=m, other=0)
+    a_val = tl.load(ba_ptr + r[:, None] * BA_STRIDE + V_HEADS + h[None, :], mask=m, other=0)
+    tl.store(b_ptr + r[:, None] * V_HEADS + h[None, :], b_val, mask=m)
+    tl.store(a_ptr + r[:, None] * V_HEADS + h[None, :], a_val, mask=m)
+
+
+def split_gdn_ba_contiguous(mixed_ba: torch.Tensor, num_v_heads: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Split contiguous [T, 2*H] BA projection into dense (b, a) in one 2D launch."""
+    tokens = mixed_ba.shape[0]
+    b = torch.empty((tokens, num_v_heads), dtype=mixed_ba.dtype, device=mixed_ba.device)
+    a = torch.empty_like(b)
+    if tokens > 0:
+        block_m = 64 if tokens >= 256 else 16
+        block_h = triton.next_power_of_2(num_v_heads)
+        _split_ba_2d_kernel[(triton.cdiv(tokens, block_m),)](
+            mixed_ba,
+            b,
+            a,
+            tokens,
+            mixed_ba.stride(0),
+            num_v_heads,
+            block_m,
+            block_h,
+        )
+    return b, a
+
+
 def fused_gdn_prepare(
     mixed_qkvz: torch.Tensor,
     mixed_ba: torch.Tensor,

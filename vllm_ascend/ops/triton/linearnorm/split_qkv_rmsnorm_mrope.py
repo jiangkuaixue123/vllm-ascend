@@ -672,6 +672,150 @@ def triton_split_qkv_rmsnorm_mrope_with_gate_out(
     return q_output, k_output, v_output
 
 
+@triton.jit(
+    do_not_specialize=[
+        "num_tokens",
+        "pos_s_axis",
+        "pos_s_tok",
+        "cache_s",
+        "cache_rows",
+    ]
+)
+def _fast_split_qkv_indexer_qk_rmsnorm_mrope_kernel(
+    in_qkv_ptr,
+    idx_proj_ptr,
+    qw_ptr,
+    kw_ptr,
+    iqw_ptr,
+    cos_sin_ptr,
+    pos_ptr,
+    out_q_ptr,
+    out_k_ptr,
+    out_v_ptr,
+    out_gate_ptr,
+    out_iq_ptr,
+    out_ik_ptr,
+    out_payload_ptr,
+    num_tokens,
+    pos_s_axis,
+    pos_s_tok,
+    cache_s,
+    cache_rows,
+    IN_ROW_S: tl.constexpr,
+    IDX_ROW_S: tl.constexpr,
+    OUT_K_S: tl.constexpr,
+    OUT_V_S: tl.constexpr,
+    NUM_Q: tl.constexpr,
+    NUM_KV: tl.constexpr,
+    HD: tl.constexpr,
+    IDX_Q_H: tl.constexpr,
+    IDX_HD: tl.constexpr,
+    HALF_R: tl.constexpr,
+    EPS: tl.constexpr,
+    IDX_EPS: tl.constexpr,
+    TOKENS_PER_PROG: tl.constexpr,
+    SEPARATE_IDX: tl.constexpr,
+    IS_1D_POS: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    start_tok = pid * TOKENS_PER_PROG
+    end_tok = tl.minimum(start_tok + TOKENS_PER_PROG, num_tokens)
+
+    d_hd = tl.arange(0, HD)
+    d_ihd = tl.arange(0, IDX_HD)
+    d_hr = tl.arange(0, HALF_R)
+    d_qtail = tl.arange(0, HD - 2 * HALF_R)
+    d_itail = tl.arange(0, IDX_HD - 2 * HALF_R)
+    q_w = (tl.load(qw_ptr + d_hd).to(tl.float32) + 1.0).to(tl.bfloat16).to(tl.float32)
+    k_w = (tl.load(kw_ptr + d_hd).to(tl.float32) + 1.0).to(tl.bfloat16).to(tl.float32)
+    iq_w = tl.load(iqw_ptr + d_ihd).to(tl.float32) + 1.0
+
+    h_q = tl.arange(0, NUM_Q)
+    h_kv = tl.arange(0, NUM_KV)
+    h_iq = tl.arange(0, IDX_Q_H)
+    Q_SZ: tl.constexpr = NUM_Q * HD
+    KV_SZ: tl.constexpr = NUM_KV * HD
+    IQ_SZ: tl.constexpr = IDX_Q_H * IDX_HD
+
+    for tok in range(start_tok, end_tok):
+        tok64 = tok.to(tl.int64)
+        pr = pos_ptr + tok64 * pos_s_tok
+        p0 = tl.minimum(tl.maximum(tl.load(pr), 0), cache_rows - 1).to(tl.int64)
+        cos = tl.load(cos_sin_ptr + p0 * cache_s + d_hr).to(tl.float32)
+        sin = tl.load(cos_sin_ptr + p0 * cache_s + HALF_R + d_hr).to(tl.float32)
+        if not IS_1D_POS:
+            p1 = tl.minimum(tl.maximum(tl.load(pr + pos_s_axis), 0), cache_rows - 1).to(tl.int64)
+            p2 = tl.minimum(tl.maximum(tl.load(pr + 2 * pos_s_axis), 0), cache_rows - 1).to(tl.int64)
+            if p1 != p0:
+                ch = tl.load(cos_sin_ptr + p1 * cache_s + d_hr).to(tl.float32)
+                sh = tl.load(cos_sin_ptr + p1 * cache_s + HALF_R + d_hr).to(tl.float32)
+                hm = d_hr % 3 == 1
+                cos = tl.where(hm, ch, cos)
+                sin = tl.where(hm, sh, sin)
+            if p2 != p0:
+                cw = tl.load(cos_sin_ptr + p2 * cache_s + d_hr).to(tl.float32)
+                sw = tl.load(cos_sin_ptr + p2 * cache_s + HALF_R + d_hr).to(tl.float32)
+                wm = (d_hr % 3 == 2) & (d_hr < 30)
+                cos = tl.where(wm, cw, cos)
+                sin = tl.where(wm, sw, sin)
+
+        row_p = in_qkv_ptr + tok64 * IN_ROW_S
+        q_base = row_p + h_q[:, None] * (2 * HD)
+        q_in = tl.load(q_base + d_hd[None, :]).to(tl.float32)
+        g_in = tl.load(q_base + HD + d_hd[None, :])
+        tl.store(out_gate_ptr + tok64 * Q_SZ + h_q[:, None] * HD + d_hd[None, :], g_in)
+
+        q_rstd = tl.rsqrt(tl.sum(q_in * q_in, axis=1) / HD + EPS)[:, None]
+        q_norm = q_in * q_rstd * q_w[None, :]
+        q_lo = extract_slice(q_norm, (0, 0), (NUM_Q, HALF_R), (1, 1))
+        q_hi = extract_slice(q_norm, (0, HALF_R), (NUM_Q, HALF_R), (1, 1))
+        q_tail = extract_slice(q_norm, (0, 2 * HALF_R), (NUM_Q, HD - 2 * HALF_R), (1, 1))
+        oq_base = out_q_ptr + tok64 * Q_SZ + h_q[:, None] * HD
+        tl.store(oq_base + d_hr[None, :], q_lo * cos[None, :] - q_hi * sin[None, :])
+        tl.store(oq_base + (HALF_R + d_hr)[None, :], q_hi * cos[None, :] + q_lo * sin[None, :])
+        tl.store(oq_base + (2 * HALF_R + d_qtail)[None, :], q_tail)
+
+        k_in = tl.load(row_p + 2 * Q_SZ + h_kv[:, None] * HD + d_hd[None, :]).to(tl.float32)
+        k_rstd = tl.rsqrt(tl.sum(k_in * k_in, axis=1) / HD + EPS)[:, None]
+        k_norm = k_in * k_rstd * k_w[None, :]
+        k_lo = extract_slice(k_norm, (0, 0), (NUM_KV, HALF_R), (1, 1))
+        k_hi = extract_slice(k_norm, (0, HALF_R), (NUM_KV, HALF_R), (1, 1))
+        k_tail = extract_slice(k_norm, (0, 2 * HALF_R), (NUM_KV, HD - 2 * HALF_R), (1, 1))
+        ok_base = out_k_ptr + tok64 * OUT_K_S + h_kv[:, None] * HD
+        tl.store(ok_base + d_hr[None, :], k_lo * cos[None, :] - k_hi * sin[None, :])
+        tl.store(ok_base + (HALF_R + d_hr)[None, :], k_hi * cos[None, :] + k_lo * sin[None, :])
+        tl.store(ok_base + (2 * HALF_R + d_qtail)[None, :], k_tail)
+
+        v_in = tl.load(row_p + 2 * Q_SZ + KV_SZ + tl.arange(0, KV_SZ))
+        tl.store(out_v_ptr + tok64 * OUT_V_S + tl.arange(0, KV_SZ), v_in)
+
+        if SEPARATE_IDX:
+            ip_row = idx_proj_ptr + tok64 * IDX_ROW_S
+        else:
+            ip_row = row_p + 2 * Q_SZ + 2 * KV_SZ
+        iq_in = tl.load(ip_row + h_iq[:, None] * IDX_HD + d_ihd[None, :]).to(tl.float32)
+        iq_rstd = tl.rsqrt(tl.sum(iq_in * iq_in, axis=1) / IDX_HD + IDX_EPS)[:, None]
+        iq_norm = (iq_in * iq_rstd * iq_w[None, :]).to(tl.bfloat16)
+        iq_lo = extract_slice(iq_norm, (0, 0), (IDX_Q_H, HALF_R), (1, 1))
+        iq_hi = extract_slice(iq_norm, (0, HALF_R), (IDX_Q_H, HALF_R), (1, 1))
+        iq_tail = extract_slice(iq_norm, (0, 2 * HALF_R), (IDX_Q_H, IDX_HD - 2 * HALF_R), (1, 1))
+        iq_rlo = ((iq_lo * cos[None, :]).to(tl.bfloat16) - (iq_hi * sin[None, :]).to(tl.bfloat16)).to(tl.bfloat16)
+        iq_rhi = ((iq_hi * cos[None, :]).to(tl.bfloat16) + (iq_lo * sin[None, :]).to(tl.bfloat16)).to(tl.bfloat16)
+        oiq_base = out_iq_ptr + tok64 * IQ_SZ + h_iq[:, None] * IDX_HD
+        tl.store(oiq_base + d_hr[None, :], iq_rlo)
+        tl.store(oiq_base + (HALF_R + d_hr)[None, :], iq_rhi)
+        tl.store(oiq_base + (2 * HALF_R + d_itail)[None, :], iq_tail)
+
+        ik_in = tl.load(ip_row + IQ_SZ + d_ihd)
+        tl.store(out_ik_ptr + tok64 * IDX_HD + d_ihd, ik_in)
+        kbits = ik_in.to(tl.uint16, bitcast=True).to(tl.int32)
+        ev = extract_slice(kbits, (0,), (IDX_HD // 2,), (2,))
+        od = extract_slice(kbits, (1,), (IDX_HD // 2,), (2,))
+        pl = out_payload_ptr + tok64 * (IDX_HD // 2 + 3)
+        tl.store(pl + tl.arange(0, IDX_HD // 2), (ev & 0xFFFF) | ((od & 0xFFFF) << 16))
+        tl.store(pl + IDX_HD // 2 + tl.arange(0, 3), tl.load(pr + tl.arange(0, 3) * pos_s_axis).to(tl.int32))
+
+
 def triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out(
     projection: torch.Tensor,
     q_weight: torch.Tensor,
@@ -740,14 +884,63 @@ def triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out(
     if not num_tokens:
         return q_output, kv_output, index_q_output, index_k_output, index_payload
 
+    k_output = kv_output[:, 0]
+    v_output = kv_output[:, 1]
+    if (
+        not torch.compiler.is_compiling()
+        and num_tokens >= 64
+        and (positions.ndim == 1 or (positions.ndim == 2 and positions.shape[0] == 3))
+        and list(mrope_section) == [11, 11, 10]
+        and rope_dim == 64
+        and head_size > rope_dim
+        and index_head_size > rope_dim
+    ):
+        tpp = 4
+        sep_idx = index_projection is not None
+        is_1d_pos = positions.ndim == 1
+        _fast_split_qkv_indexer_qk_rmsnorm_mrope_kernel[(triton.cdiv(num_tokens, tpp),)](
+            projection,
+            index_projection if sep_idx else projection,
+            q_weight,
+            k_weight,
+            index_q_weight,
+            cos_sin,
+            positions,
+            q_output,
+            k_output,
+            v_output,
+            gate_output,
+            index_q_output,
+            index_k_output,
+            index_payload,
+            num_tokens,
+            0 if is_1d_pos else positions.stride(0),
+            positions.stride(-1),
+            cos_sin.stride(0),
+            cos_sin.shape[0],
+            IN_ROW_S=projection.shape[1],
+            IDX_ROW_S=index_projection.shape[1] if sep_idx else 0,
+            OUT_K_S=k_output.stride(0),
+            OUT_V_S=v_output.stride(0),
+            NUM_Q=num_q_heads,
+            NUM_KV=num_kv_heads,
+            HD=head_size,
+            IDX_Q_H=index_num_q_heads,
+            IDX_HD=index_head_size,
+            HALF_R=rope_dim // 2,
+            EPS=eps,
+            IDX_EPS=index_eps,
+            TOKENS_PER_PROG=tpp,
+            SEPARATE_IDX=sep_idx,
+            IS_1D_POS=is_1d_pos,
+        )
+        return q_output, kv_output, index_q_output, index_k_output, index_payload
     core_num = get_vectorcore_num()
     front_core_num = num_tokens % core_num or core_num
     num_tokens_each_front_core = (num_tokens + core_num - 1) // core_num
     tail_core_num = core_num - front_core_num if num_tokens > core_num else 0
     num_tokens_each_tail_core = num_tokens // core_num
     block_dim = min(core_num, front_core_num + tail_core_num)
-    k_output = kv_output[:, 0]
-    v_output = kv_output[:, 1]
     split_qkv_rmsnorm_mrope_kernel[(block_dim,)](
         projection,
         q_weight,

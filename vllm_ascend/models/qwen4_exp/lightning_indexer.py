@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Protocol
 
 import torch
+from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
 
 from vllm_ascend.models.qwen4_exp.capabilities import use_qsa_hotpath
@@ -19,6 +20,110 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu
 _HEAD_DIM = 128
 _LI_CU_Q_CACHE: dict[tuple[int, torch.dtype, int], torch.Tensor] = {}
 _G8_COMPACT_WIDTH: dict[tuple[int, int], int] = {}
+_G8_PREBUILT_UNION: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+
+@triton.jit
+def _store_qsa_kv_2d_kernel(
+    k_ptr,
+    v_ptr,
+    kc_ptr,
+    vc_ptr,
+    slots_ptr,
+    rows,
+    num_blocks,
+    s_kr,
+    s_vr,
+    s_kcb,
+    s_kct,
+    s_vcb,
+    s_vct,
+    PAGE_SIZE: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    KV_WIDTH: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+) -> None:
+    pid = tl.program_id(0)
+    r = pid * BLOCK_R + tl.arange(0, BLOCK_R)
+    d = tl.arange(0, BLOCK_D)
+    rm = r < rows
+    dm = d < KV_WIDTH
+    slot = tl.load(slots_ptr + r, mask=rm, other=-1).to(tl.int64)
+    cap = num_blocks * PAGE_SIZE
+    valid = rm & (slot >= 0) & (slot < cap)
+    safe_slot = tl.minimum(tl.maximum(slot, 0), cap - 1)
+    blk = safe_slot // PAGE_SIZE
+    tok = safe_slot % PAGE_SIZE
+    m = valid[:, None] & dm[None, :]
+    kv = tl.load(k_ptr + r[:, None] * s_kr + d[None, :], mask=m, other=0)
+    tl.store(kc_ptr + blk[:, None] * s_kcb + tok[:, None] * s_kct + d[None, :], kv, mask=m)
+    vv = tl.load(v_ptr + r[:, None] * s_vr + d[None, :], mask=m, other=0)
+    tl.store(vc_ptr + blk[:, None] * s_vcb + tok[:, None] * s_vct + d[None, :], vv, mask=m)
+
+
+@triton.jit
+def _g8_sorted_union_2d_kernel(
+    g8_sorted_ptr,
+    logical_pos_ptr,
+    u_idx_ptr,
+    u_cnt_ptr,
+    u_ext_ptr,
+    num_groups,
+    s_g8_r,
+    SEL_TOPK: tl.constexpr,
+    OUT_W: tl.constexpr,
+    BLOCK_G: tl.constexpr,
+    PAD_C: tl.constexpr,
+) -> None:
+    pid = tl.program_id(0)
+    g = pid * BLOCK_G + tl.arange(0, BLOCK_G)
+    gm = g < num_groups
+    pos0 = tl.load(logical_pos_ptr + g * 8, mask=gm, other=0).to(tl.int32)
+    b0 = pos0 // 4
+    b1 = b0 + 1
+
+    c = tl.arange(0, PAD_C)
+    cm_in = gm[:, None] & (c[None, :] < SEL_TOPK)
+    raw = tl.load(g8_sorted_ptr + g[:, None] * s_g8_r + c[None, :], mask=cm_in, other=536870912)
+    is_lt = (c[None, :] < SEL_TOPK) & (raw >= 0) & (raw < b0[:, None])
+    has_b0 = tl.sum(((c[None, :] < SEL_TOPK) & (raw == b0[:, None])).to(tl.int32), axis=1) > 0
+    has_b1 = tl.sum(((c[None, :] < SEL_TOPK) & (raw == b1[:, None])).to(tl.int32), axis=1) > 0
+    n_lt = tl.sum(is_lt.to(tl.int32), axis=1)
+    cnt = n_lt + 2
+    tl.store(u_cnt_ptr + g, cnt, mask=gm)
+
+    is_c_lt = c[None, :] < n_lt[:, None]
+    is_c_b0 = c[None, :] == n_lt[:, None]
+    is_c_b1 = c[None, :] == (n_lt[:, None] + 1)
+    out_blk = tl.where(is_c_lt, raw, tl.where(is_c_b0, b0[:, None], tl.where(is_c_b1, b1[:, None], -1)))
+    cm_out = gm[:, None] & (c[None, :] < OUT_W)
+    tl.store(u_idx_ptr + g[:, None] * OUT_W + c[None, :], out_blk, mask=cm_out)
+
+    m0 = tl.where(
+        is_c_lt,
+        255,
+        tl.where(is_c_b0, tl.where(has_b0[:, None], 255, 7), tl.where(is_c_b1, tl.where(has_b1[:, None], 240, 112), 0)),
+    )
+    m1 = tl.where(
+        is_c_lt,
+        255,
+        tl.where(is_c_b0, tl.where(has_b0[:, None], 254, 6), tl.where(is_c_b1, tl.where(has_b1[:, None], 224, 96), 0)),
+    )
+    m2 = tl.where(
+        is_c_lt,
+        255,
+        tl.where(is_c_b0, tl.where(has_b0[:, None], 252, 4), tl.where(is_c_b1, tl.where(has_b1[:, None], 192, 64), 0)),
+    )
+    m3 = tl.where(
+        is_c_lt,
+        255,
+        tl.where(is_c_b0, tl.where(has_b0[:, None], 248, 0), tl.where(is_c_b1, tl.where(has_b1[:, None], 128, 0), 0)),
+    )
+    ebase = u_ext_ptr + g[:, None] * (OUT_W * 4) + c[None, :] * 4
+    tl.store(ebase + 0, m0, mask=cm_out)
+    tl.store(ebase + 1, m1, mask=cm_out)
+    tl.store(ebase + 2, m2, mask=cm_out)
+    tl.store(ebase + 3, m3, mask=cm_out)
 
 
 class QSAIndexerMetadataProtocol(Protocol):
@@ -190,6 +295,79 @@ def qsa_select_paged_tokens_lightning_v2(
             **grouped_common,
         )
         g8 = groups_4.squeeze(1)[1::2]
+        can_direct_union = (
+            hotpath
+            and sel_topk == 127
+            and main_key is not None
+            and main_value is not None
+            and main_key_cache is not None
+            and main_value_cache is not None
+            and main_slot_mapping is not None
+            and main_key_cache.ndim == 4
+            and main_value_cache.shape == main_key_cache.shape
+            and main_key_cache.shape[2] == 1
+            and main_key_cache.stride(3) == 1
+            and main_value_cache.stride(3) == 1
+        )
+        if can_direct_union:
+            k_rows = main_key[:, 0] if main_key.ndim == 3 else main_key
+            v_rows = main_value[:, 0] if main_value.ndim == 3 else main_value
+            slots = main_slot_mapping.reshape(-1)
+            if (
+                k_rows.ndim == 2
+                and v_rows.shape == k_rows.shape
+                and k_rows.shape[0] >= rows
+                and slots.shape[0] >= rows
+                and k_rows.shape[1] == main_key_cache.shape[3]
+                and k_rows.stride(1) == 1
+                and v_rows.stride(1) == 1
+                and k_rows.dtype == main_key_cache.dtype
+                and v_rows.dtype == main_value_cache.dtype
+            ):
+                kv_width = k_rows.shape[1]
+                block_d = triton.next_power_of_2(kv_width)
+                block_r = 8 if block_d >= 512 else 16
+                _store_qsa_kv_2d_kernel[(triton.cdiv(rows, block_r),)](
+                    k_rows,
+                    v_rows,
+                    main_key_cache,
+                    main_value_cache,
+                    slots,
+                    rows,
+                    main_key_cache.shape[0],
+                    k_rows.stride(0),
+                    v_rows.stride(0),
+                    main_key_cache.stride(0),
+                    main_key_cache.stride(1),
+                    main_value_cache.stride(0),
+                    main_value_cache.stride(1),
+                    PAGE_SIZE=main_key_cache.shape[1],
+                    BLOCK_R=block_r,
+                    KV_WIDTH=kv_width,
+                    BLOCK_D=block_d,
+                )
+                g8_sorted = torch.where(g8 >= 0, g8, 536870912).sort(dim=-1).values
+                out_w = sel_topk + 2
+                u_idx = torch.empty((1, q_groups_8, out_w), dtype=torch.int32, device=query.device)
+                u_cnt = torch.empty((1, q_groups_8), dtype=torch.int32, device=query.device)
+                u_ext = torch.empty((1, q_groups_8, out_w * 4), dtype=torch.int32, device=query.device)
+                _g8_sorted_union_2d_kernel[(triton.cdiv(q_groups_8, 16),)](
+                    g8_sorted,
+                    attn_metadata.logical_positions[:rows],
+                    u_idx,
+                    u_cnt,
+                    u_ext,
+                    q_groups_8,
+                    g8_sorted.stride(0),
+                    SEL_TOPK=sel_topk,
+                    OUT_W=out_w,
+                    BLOCK_G=16,
+                    PAD_C=256,
+                )
+                _G8_COMPACT_WIDTH.pop((out.data_ptr(), rows), None)
+                _G8_PREBUILT_UNION[(out.data_ptr(), rows)] = (u_idx, u_cnt, u_ext)
+                return out
+        _G8_PREBUILT_UNION.pop((out.data_ptr(), rows), None)
         g8_exp = (
             g8.unsqueeze(1)
             .expand(q_groups_8, 8, sel_topk)
@@ -210,6 +388,7 @@ def qsa_select_paged_tokens_lightning_v2(
             _G8_COMPACT_WIDTH[(out.data_ptr(), rows)] = 258
     else:
         _G8_COMPACT_WIDTH.pop((out.data_ptr(), rows), None)
+        _G8_PREBUILT_UNION.pop((out.data_ptr(), rows), None)
         # MRV2 prepares one schedule outside the layer loop. A caller that trims
         # the query further must regenerate it for the new boundary instead.
         metadata = getattr(attn_metadata, "qsa_lightning_v2_metadata", None)

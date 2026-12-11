@@ -92,8 +92,8 @@ def qsa_sigmoid_mul_(output: torch.Tensor, gate: torch.Tensor, num_actual_tokens
     if rows == 0:
         return
     if rows > 256 and width >= 1024:
-        block_r = 2
-        block_c = 2048
+        block_r = 8
+        block_c = 1024
         _qsa_sigmoid_mul_2d_kernel[(triton.cdiv(rows, block_r), triton.cdiv(width, block_c))](
             output,
             gate,

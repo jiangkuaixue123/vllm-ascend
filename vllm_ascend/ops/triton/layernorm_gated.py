@@ -189,6 +189,29 @@ def _layer_norm_fwd_infer_rms_kernel_npu(
     tl.store(y_ptrs, y, mask=row_mask[:, None] & col_mask[None, :])
 
 
+@triton.jit(do_not_specialize=["M", "eps"])
+def _layer_norm_fwd_infer_rms_contig_128_kernel_npu(
+    X,
+    Y,
+    W,
+    Z,
+    M,
+    eps,
+    BLOCK_M: tl.constexpr,
+):
+    pid_m = tl.program_id(0)
+    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = tl.arange(0, 128)
+    row_mask = rows < M
+    w = tl.load(W + cols).to(tl.float32)
+    offsets = rows[:, None] * 128 + cols[None, :]
+    x = tl.load(X + offsets, mask=row_mask[:, None], other=0.0).to(tl.float32)
+    z = tl.load(Z + offsets, mask=row_mask[:, None], other=0.0).to(tl.float32)
+    rstd = tl.rsqrt(tl.sum(x * x, axis=1) / 128.0 + eps)
+    y = (x * rstd[:, None]) * w[None, :] * (z * tl.sigmoid(z))
+    tl.store(Y + offsets, y, mask=row_mask[:, None])
+
+
 def layer_norm_fwd_npu(
     x,
     weight,
@@ -226,6 +249,31 @@ def layer_norm_fwd_npu(
     BLOCK_N = min(MAX_FUSED_SIZE, triton.next_power_of_2(group_size))
     if group_size > BLOCK_N:
         raise RuntimeError(f"layer_norm_fwd_npu: Feature dim too large, got {group_size}, max supported is {BLOCK_N}.")
+
+    if (
+        is_rms_norm
+        and not torch.is_grad_enabled()
+        and bias is None
+        and norm_before_gate
+        and activation in ("swish", "silu")
+        and ngroups == 1
+        and group_size == 128
+        and z is not None
+        and M >= 1024
+        and x.is_contiguous()
+        and out.is_contiguous()
+        and z.is_contiguous()
+    ):
+        _layer_norm_fwd_infer_rms_contig_128_kernel_npu[(triton.cdiv(M, 128),)](
+            x,
+            out,
+            weight,
+            z,
+            M,
+            eps,
+            BLOCK_M=128,
+        )
+        return out, None, None
 
     # Choose BLOCK_M: e.g., 16, 32, 64 — depends on NPU vector core capacity
     BLOCK_M = 64  # Tune this based on your NPU's register/shared memory

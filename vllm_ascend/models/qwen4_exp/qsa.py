@@ -794,13 +794,32 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                 else:
                     qsa_store_packed_key_position_rows_fused(*packed_store_args, source_row_map)
             else:
-                raw_store_args = (
-                    raw_key_cache,
-                    rope_position_cache,
-                    raw_metadata.slot_mapping,
-                    raw_rows,
-                    position_rows,
-                )
+                state_ring_size = raw_key_cache.shape[1]
+                if (
+                    not torch.compiler.is_compiling()
+                    and source_row_map is None
+                    and raw_metadata.query_start_loc.numel() == 2
+                    and raw_metadata.block_table.shape[0] == 1
+                    and num_tokens > state_ring_size
+                    and raw_metadata.slot_mapping.shape[0] == num_tokens
+                    and raw_rows.shape[0] == num_tokens
+                    and position_rows.shape[0] == num_tokens
+                ):
+                    raw_store_args = (
+                        raw_key_cache,
+                        rope_position_cache,
+                        raw_metadata.slot_mapping[-state_ring_size:],
+                        raw_rows[-state_ring_size:],
+                        position_rows[-state_ring_size:],
+                    )
+                else:
+                    raw_store_args = (
+                        raw_key_cache,
+                        rope_position_cache,
+                        raw_metadata.slot_mapping,
+                        raw_rows,
+                        position_rows,
+                    )
                 if source_row_map is None:
                     qsa_store_key_position_rows_fused(*raw_store_args)
                 else:

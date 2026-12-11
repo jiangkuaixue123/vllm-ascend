@@ -116,6 +116,85 @@ def _gdn_lazy_mxfp8_linear(linear_layer: nn.Module, x: torch.Tensor) -> torch.Te
     )
 
 
+def _gdn_lazy_mxfp8_split_qkv_z(
+    linear_layer: nn.Module, x: torch.Tensor, qkv_width: int
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Use Ascend 950DT MXFP8 QuantBatchMatmulV3 to produce contiguous QKV and Z directly.
+
+    Sharing the single dynamic MXFP8 activation quantization between ``weight[:qkv_width]``
+    and ``weight[qkv_width:]`` matches the packed ``in_proj_qkvz`` output bit-for-bit while
+    eliminating the ``fused_gdn_prepare`` copy and giving ``layernorm_gated`` a contiguous Z.
+    """
+    if (
+        torch.compiler.is_compiling()
+        or x.ndim != 2
+        or x.shape[0] < 512
+        or x.dtype != torch.bfloat16
+        or x.device.type != "npu"
+        or getattr(linear_layer, "tp_size", 1) != 1
+        or getattr(linear_layer, "bias", None) is not None
+    ):
+        return None
+    weight = getattr(linear_layer, "weight", None)
+    if (
+        not isinstance(weight, torch.Tensor)
+        or weight.ndim != 2
+        or weight.dtype != torch.bfloat16
+        or weight.device != x.device
+        or weight.shape[0] <= qkv_width
+        or qkv_width % 32 != 0
+        or (weight.shape[0] - qkv_width) % 32 != 0
+        or weight.shape[1] % 64 != 0
+        or weight.shape[1] != x.shape[1]
+    ):
+        return None
+    cache_key = (id(weight), qkv_width)
+    cached = _GDN_LAZY_MXFP8_CACHE.get(cache_key)
+    w_ptr = weight.data_ptr()
+    w_shape = tuple(weight.shape)
+    if cached is None or cached[0] != w_ptr or cached[1] != w_shape:
+        w_det = weight.detach()
+        if torch_npu.get_npu_format(w_det) != 2:
+            w_det = torch_npu.npu_format_cast(w_det, 2)
+        w_qkv = w_det[:qkv_width].contiguous()
+        w_z = w_det[qkv_width:].contiguous()
+        wq_qkv, ws_qkv = torch_npu.npu_dynamic_mx_quant(w_qkv, dst_type=torch.float8_e4m3fn)
+        wq_qkv_nz = torch_npu.npu_format_cast(
+            wq_qkv.transpose(0, 1).contiguous(), 29, customize_dtype=torch.float8_e4m3fn
+        )
+        ws_qkv_t = ws_qkv.transpose(0, 1).contiguous()
+        wq_z, ws_z = torch_npu.npu_dynamic_mx_quant(w_z, dst_type=torch.float8_e4m3fn)
+        wq_z_nz = torch_npu.npu_format_cast(
+            wq_z.transpose(0, 1).contiguous(), 29, customize_dtype=torch.float8_e4m3fn
+        )
+        ws_z_t = ws_z.transpose(0, 1).contiguous()
+        _GDN_LAZY_MXFP8_CACHE[cache_key] = (w_ptr, w_shape, (wq_qkv_nz, ws_qkv_t), (wq_z_nz, ws_z_t))
+    else:
+        _, _, (wq_qkv_nz, ws_qkv_t), (wq_z_nz, ws_z_t) = cached
+    qx, xs = torch_npu.npu_dynamic_mx_quant(x.contiguous(), dst_type=torch.float8_e4m3fn)
+    mixed_qkv = torch_npu.npu_quant_matmul(
+        qx,
+        wq_qkv_nz,
+        ws_qkv_t,
+        scale_dtype=torch_npu.float8_e8m0fnu,
+        pertoken_scale=xs,
+        pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
+        output_dtype=x.dtype,
+        group_sizes=[1, 1, 32],
+    )
+    z_flat = torch_npu.npu_quant_matmul(
+        qx,
+        wq_z_nz,
+        ws_z_t,
+        scale_dtype=torch_npu.float8_e8m0fnu,
+        pertoken_scale=xs,
+        pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
+        output_dtype=x.dtype,
+        group_sizes=[1, 1, 32],
+    )
+    return mixed_qkv, z_flat
+
+
 def _gdn_ba_stream() -> torch.npu.Stream:
     """Share one persistent auxiliary projection stream across GDN layers."""
     global _GDN_BA_STREAM
@@ -643,11 +722,31 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 # Run in_proj_qkvz and in_proj_ba sequentially on the current stream:
                 # avoids Cube/HBM contention during prefill and avoids mutating the
                 # lazy module-global _GDN_BA_STREAM during short eager decode/check calls.
-                packed_qkvz = _gdn_lazy_mxfp8_linear(self.in_proj_qkvz, hidden_states)
-                if packed_qkvz is None:
-                    packed_qkvz, _ = self.in_proj_qkvz(hidden_states)
-                packed_ba, _ = self.in_proj_ba(hidden_states)
-                num_tokens = packed_qkvz.size(0)
+                qkv_width = (self.key_dim * 2 + self.value_dim) // self.tp_size
+                split_qkv_z = (
+                    _gdn_lazy_mxfp8_split_qkv_z(self.in_proj_qkvz, hidden_states, qkv_width)
+                    if pcp_group is None
+                    else None
+                )
+                if split_qkv_z is not None:
+                    mixed_qkv, z_flat = split_qkv_z
+                    ba, _ = self.in_proj_ba(hidden_states)
+                    num_tokens = mixed_qkv.size(0)
+                    z = z_flat.reshape(num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim)
+                    if not hasattr(self, "split_ba") and ba.ndim == 2 and ba.stride(1) == 1:
+                        from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import split_gdn_ba_contiguous
+
+                        b, a = split_gdn_ba_contiguous(ba, self.num_v_heads // self.tp_size)
+                    else:
+                        b, a = self._split_ba_for_tp(ba)
+                        b = b.contiguous()
+                        a = a.contiguous()
+                else:
+                    packed_qkvz = _gdn_lazy_mxfp8_linear(self.in_proj_qkvz, hidden_states)
+                    if packed_qkvz is None:
+                        packed_qkvz, _ = self.in_proj_qkvz(hidden_states)
+                    packed_ba, _ = self.in_proj_ba(hidden_states)
+                    num_tokens = packed_qkvz.size(0)
             else:
                 projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
                 projected_states_ba, _ = self.in_proj_ba(hidden_states)
@@ -711,11 +810,18 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     False,
                 )
         else:
-            core_attn_out = torch.zeros(
-                (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
-                dtype=hidden_states.dtype,
-                device=hidden_states.device,
-            )
+            if metadata is not None and getattr(metadata, "num_actual_tokens", -1) == num_tokens:
+                core_attn_out = torch.empty(
+                    (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
+                    dtype=hidden_states.dtype,
+                    device=hidden_states.device,
+                )
+            else:
+                core_attn_out = torch.zeros(
+                    (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
+                    dtype=hidden_states.dtype,
+                    device=hidden_states.device,
+                )
             torch.ops.vllm.qwen_gdn_attention_core_norm_with_output(
                 mixed_qkv,
                 b,

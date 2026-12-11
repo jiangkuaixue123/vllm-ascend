@@ -57,6 +57,37 @@ def _grouped_gemma_rmsnorm_kernel(
     )
 
 
+@triton.jit
+def _grouped_gemma_rmsnorm_2d_kernel(
+    x_ptr,
+    weight_ptr,
+    output_ptr,
+    rows,
+    stride_x_row,
+    stride_output_row,
+    GROUP_DIM: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    WEIGHT_SHARED: tl.constexpr,
+    EPS: tl.constexpr,
+) -> None:
+    pid_r = tl.program_id(0)
+    group = tl.program_id(1)
+    r = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
+    rm = r < rows
+    col = tl.arange(0, BLOCK_SIZE)
+    cm = col < GROUP_DIM
+    m = rm[:, None] & cm[None, :]
+    offsets = group * GROUP_DIM + col
+    weight_offsets = col if WEIGHT_SHARED else offsets
+    values = tl.load(x_ptr + r[:, None] * stride_x_row + offsets[None, :], mask=m, other=0.0).to(tl.float32)
+    weights = tl.load(weight_ptr + weight_offsets, mask=cm, other=0.0).to(tl.float32)
+    rstd = tl.rsqrt(tl.sum(values * values, axis=1) / GROUP_DIM + EPS)[:, None]
+    normalized = values * rstd
+    normalized += normalized * weights[None, :]
+    tl.store(output_ptr + r[:, None] * stride_output_row + offsets[None, :], normalized, mask=m)
+
+
 def _grouped_gemma_rmsnorm(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -82,6 +113,22 @@ def _grouped_gemma_rmsnorm(
     block_size = triton.next_power_of_2(group_dim)
     output = x.new_empty(x.shape)
     if rows:
+        if rows > 256 and block_size <= 2048:
+            block_r = 4
+            _grouped_gemma_rmsnorm_2d_kernel[(triton.cdiv(rows, block_r), num_groups)](
+                x,
+                weight,
+                output,
+                rows,
+                x.stride(0),
+                output.stride(0),
+                GROUP_DIM=group_dim,
+                BLOCK_R=block_r,
+                BLOCK_SIZE=block_size,
+                WEIGHT_SHARED=weight_numel == group_dim,
+                EPS=eps,
+            )
+            return output
         _grouped_gemma_rmsnorm_kernel[(rows * num_groups,)](
             x,
             weight,
