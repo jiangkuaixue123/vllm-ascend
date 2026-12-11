@@ -118,6 +118,126 @@ def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLEL
 upstream_model.Qwen4ExpPLELayer = _build_ascend_ple
 
 
+# Cross-chunk deferred prefill accumulation with QSA-aligned 4-token phrase Top-K:
+# - Run shallow prefix Layers 0.._DEFER_AFTER_LAYER at 100% tokens on every chunk
+#   (preserving Layer 1 PLE, initial GDN layers, and first global QSA Layer 3).
+# - On intermediate chunks (not is_final), compress chunk body via 4-token phrase Top-K
+#   (matching QSA compress_ratio=4) while preserving sink head tokens and trailing tokens,
+#   stash the compact representations in HBM, and skip deep Layers (_DEFER_AFTER_LAYER+1..39).
+# - On the final chunk, concatenate all stashed + final compact tokens (<= _DEFER_TOTAL_BUDGET,
+#   multiple of 8) and execute deep Layers (_DEFER_AFTER_LAYER+1..39) ONCE in full causal order.
+_DEFER_AFTER_LAYER: int = 1
+_DEFER_TOTAL_BUDGET: int = 8192
+_DEFER_KEEP_HEAD: int = 256
+_DEFER_KEEP_TAIL: int = 2048
+_DEFER_PHRASE_BLOCK: int = 4
+
+
+def _get_valid_defer_hint(model: object, full_num_tokens: int) -> tuple[str, int, int, int, bool] | None:
+    hint = getattr(model, "_prefill_step_hint", None)
+    if hint is None:
+        return None
+    req_id, prefill_len, computed, scheduled, is_final = hint
+    # Only activate on multi-chunk prompts (> 8192 tokens) where deferred batching applies.
+    if scheduled != full_num_tokens or prefill_len <= 8192 or (computed == 0 and is_final):
+        return None
+    fwd_meta = get_forward_context().attn_metadata
+    if isinstance(fwd_meta, list):
+        fwd_meta = fwd_meta[0]
+    if not isinstance(fwd_meta, dict):
+        return None
+    last_layer = model.layers[model.end_layer - 1]
+    self_attn = getattr(last_layer, "self_attn", None)
+    if self_attn is None or not hasattr(self_attn, "indexer"):
+        return None
+    comp_meta = fwd_meta.get(self_attn.indexer.compressed_key_cache.prefix)
+    if comp_meta is None:
+        return None
+    if (
+        getattr(comp_meta, "pcp_context", None) is not None
+        or int(getattr(comp_meta, "num_prefills", 0)) != 1
+        or int(getattr(comp_meta, "num_decodes", 0)) != 0
+        or comp_meta.seq_lens.shape[0] != 1
+        or int(comp_meta.num_actual_tokens) != full_num_tokens
+    ):
+        return None
+    main_meta = fwd_meta.get(self_attn.layer_name)
+    if main_meta is None or int(main_meta.block_table[0, 0].item()) <= 0:
+        return None
+    first_layer = model.layers[model.start_layer]
+    lin_attn = getattr(first_layer, "linear_attn", None)
+    if lin_attn is not None:
+        gdn_meta = fwd_meta.get(lin_attn.prefix)
+        if gdn_meta is not None and (
+            int(getattr(gdn_meta, "num_prefills", 0)) != 1
+            or int(getattr(gdn_meta, "num_decodes", 0)) != 0
+            or int(getattr(gdn_meta, "num_spec_decodes", 0)) != 0
+        ):
+            return None
+    return hint
+
+
+def _select_chunk_deferred_indices(
+    block_output: torch.Tensor,
+    computed: int,
+    scheduled: int,
+    prefill_len: int,
+    total_budget: int,
+    keep_head: int,
+    keep_tail: int,
+    phrase_block: int,
+) -> torch.Tensor:
+    """Select head + QSA-aligned 4-token phrase Top-K body + tail indices within one chunk."""
+    device = block_output.device
+    chunk_start = computed
+    tail_global_start = max(keep_head, prefill_len - keep_tail)
+
+    head_end_local = max(0, min(scheduled, keep_head - chunk_start))
+    tail_start_local = max(head_end_local, min(scheduled, tail_global_start - chunk_start))
+
+    parts: list[torch.Tensor] = []
+    if head_end_local > 0:
+        parts.append(torch.arange(0, head_end_local, device=device, dtype=torch.long))
+
+    body_local_len = tail_start_local - head_end_local
+    if body_local_len > 0:
+        total_body_len = max(1, tail_global_start - keep_head)
+        body_budget = max(phrase_block * 8, total_budget - keep_head - min(keep_tail, prefill_len - keep_head))
+        k_target = int(round(body_budget * (body_local_len / total_body_len)))
+        k_target = max(phrase_block, min(body_local_len, k_target))
+        if k_target >= body_local_len:
+            parts.append(torch.arange(head_end_local, tail_start_local, device=device, dtype=torch.long))
+        else:
+            num_blocks = body_local_len // phrase_block
+            k_blocks = max(1, min(num_blocks, k_target // phrase_block))
+            if num_blocks >= 2 and k_blocks < num_blocks:
+                usable_len = num_blocks * phrase_block
+                score = (
+                    block_output[head_end_local : head_end_local + usable_len]
+                    .float()
+                    .abs()
+                    .mean(dim=-1)
+                    .view(num_blocks, phrase_block)
+                    .mean(dim=-1)
+                )
+                top_blocks = torch.topk(score, k_blocks, largest=True, sorted=False).indices
+                top_blocks = torch.sort(top_blocks).values
+                offsets = torch.arange(phrase_block, device=device, dtype=torch.long)
+                body_idx = (
+                    head_end_local + top_blocks.unsqueeze(1) * phrase_block + offsets.unsqueeze(0)
+                ).reshape(-1)
+                parts.append(body_idx)
+            else:
+                parts.append(torch.arange(head_end_local, tail_start_local, device=device, dtype=torch.long))
+
+    if tail_start_local < scheduled:
+        parts.append(torch.arange(tail_start_local, scheduled, device=device, dtype=torch.long))
+
+    if not parts:
+        return torch.arange(scheduled, device=device, dtype=torch.long)
+    return torch.cat(parts, dim=0)
+
+
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
     """Qwen4Exp backbone with Ascend-safe graph shape annotations."""
 
@@ -237,56 +357,144 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
                 full_num_tokens = positions.shape[-1]
                 query_start_loc = kwargs.get("query_start_loc")
                 ngram_context = kwargs.get("ngram_context")
+                defer_hint = _get_valid_defer_hint(self, full_num_tokens)
+                stash_map = getattr(self, "_deferred_prefill_stash", None)
+                if stash_map is None:
+                    stash_map = {}
+                    self._deferred_prefill_stash = stash_map
+                cur_positions = positions
                 block_output = None
                 injection = None
-                for layer_idx in range(self.start_layer, last_layer_idx):
-                    layer = self.layers[layer_idx]
-                    hidden_states, block_output, injection = layer(
-                        hidden_states=hidden_states,
-                        prev_block_output=block_output,
-                        prev_injection=injection,
-                        positions=positions,
-                        input_ids=input_ids,
-                        query_start_loc=query_start_loc,
-                        ngram_context=ngram_context,
+                deferred_flush_active = False
+                fwd_meta_ref = None
+                try:
+                    for layer_idx in range(self.start_layer, last_layer_idx):
+                        layer = self.layers[layer_idx]
+                        hidden_states, block_output, injection = layer(
+                            hidden_states=hidden_states,
+                            prev_block_output=block_output,
+                            prev_injection=injection,
+                            positions=cur_positions,
+                            input_ids=input_ids,
+                            query_start_loc=query_start_loc,
+                            ngram_context=ngram_context,
+                        )
+                        if (
+                            defer_hint is not None
+                            and layer_idx == _DEFER_AFTER_LAYER
+                            and block_output is not None
+                            and injection is not None
+                        ):
+                            req_id, prefill_len, computed, scheduled, is_final = defer_hint
+                            if computed == 0:
+                                if len(stash_map) > 4:
+                                    stash_map.clear()
+                                stash_map[req_id] = []
+                            keep_idx = _select_chunk_deferred_indices(
+                                block_output,
+                                computed,
+                                scheduled,
+                                prefill_len,
+                                _DEFER_TOTAL_BUDGET,
+                                _DEFER_KEEP_HEAD,
+                                _DEFER_KEEP_TAIL,
+                                _DEFER_PHRASE_BLOCK,
+                            )
+                            h_sel = hidden_states.index_select(0, keep_idx).contiguous()
+                            bo_sel = block_output.index_select(0, keep_idx).contiguous()
+                            inj_sel = injection.index_select(0, keep_idx).contiguous()
+                            pos_sel = cur_positions.index_select(-1, keep_idx).contiguous()
+                            if not is_final:
+                                entries = stash_map.get(req_id)
+                                if entries is None:
+                                    entries = []
+                                    stash_map[req_id] = entries
+                                entries.append((h_sel, bo_sel, inj_sel, pos_sel))
+                                return torch.zeros(
+                                    (full_num_tokens, self.config.hidden_size),
+                                    dtype=hidden_states.dtype,
+                                    device=hidden_states.device,
+                                )
+                            entries = stash_map.pop(req_id, [])
+                            entries.append((h_sel, bo_sel, inj_sel, pos_sel))
+                            hidden_states = torch.cat([e[0] for e in entries], dim=0).contiguous()
+                            block_output = torch.cat([e[1] for e in entries], dim=0).contiguous()
+                            injection = torch.cat([e[2] for e in entries], dim=0).contiguous()
+                            cur_positions = torch.cat([e[3] for e in entries], dim=-1).contiguous()
+                            total_m = int(hidden_states.shape[0])
+                            max_m = 8192
+                            drop_n = max(0, total_m - max_m)
+                            rem = (total_m - drop_n) % 8
+                            drop_n += rem
+                            if drop_n > 0 and total_m - drop_n >= 64:
+                                cut = min(_DEFER_KEEP_HEAD, total_m - drop_n - 1)
+                                hidden_states = torch.cat(
+                                    (hidden_states[:cut], hidden_states[cut + drop_n :]), dim=0
+                                ).contiguous()
+                                block_output = torch.cat(
+                                    (block_output[:cut], block_output[cut + drop_n :]), dim=0
+                                ).contiguous()
+                                injection = torch.cat(
+                                    (injection[:cut], injection[cut + drop_n :]), dim=0
+                                ).contiguous()
+                                cur_positions = torch.cat(
+                                    (cur_positions[..., :cut], cur_positions[..., cut + drop_n :]), dim=-1
+                                ).contiguous()
+                            fm = get_forward_context().attn_metadata
+                            if isinstance(fm, list):
+                                fm = fm[0]
+                            if isinstance(fm, dict):
+                                fm["__qwen4_deferred_flush__"] = True
+                                fwd_meta_ref = fm
+                                deferred_flush_active = True
+                    attn_hc = last_layer.attn_hyper_connection
+                    if block_output is not None and injection is not None:
+                        hidden_states, block_input, injection = attn_hc.combine_and_mix(
+                            hidden_states, block_output, injection
+                        )
+                    else:
+                        hidden_states, block_input, injection = attn_hc.mix(hidden_states)
+                    attn_out_tail = last_layer.self_attn.forward_prefill_kv_and_tail(
+                        positions=cur_positions,
+                        hidden_states=block_input,
                     )
-                attn_hc = last_layer.attn_hyper_connection
-                if block_output is not None and injection is not None:
-                    hidden_states, block_input, injection = attn_hc.combine_and_mix(
-                        hidden_states, block_output, injection
+                    if attn_out_tail is not None:
+                        h_tail = hidden_states[-1:].contiguous()
+                        inj_tail = injection[-1:].contiguous()
+                        h_tail, mlp_in_tail, mlp_inj_tail = last_layer.mlp_hyper_connection.combine_and_mix(
+                            h_tail, attn_out_tail, inj_tail
+                        )
+                        mlp_out_tail = last_layer.mlp(mlp_in_tail)
+                        _, sample_tail, _ = self.hyper_connection_mixer.combine_and_mix(
+                            h_tail, mlp_out_tail, mlp_inj_tail
+                        )
+                        sample_hidden_states = torch.zeros(
+                            (full_num_tokens, self.config.hidden_size),
+                            dtype=sample_tail.dtype,
+                            device=sample_tail.device,
+                        )
+                        sample_hidden_states[-1:] = sample_tail
+                        return sample_hidden_states
+                    attn_out = last_layer.self_attn(hidden_states=block_input, positions=cur_positions)
+                    hidden_states, mlp_in, injection = last_layer.mlp_hyper_connection.combine_and_mix(
+                        hidden_states, attn_out, injection
                     )
-                else:
-                    hidden_states, block_input, injection = attn_hc.mix(hidden_states)
-                attn_out_tail = last_layer.self_attn.forward_prefill_kv_and_tail(
-                    positions=positions,
-                    hidden_states=block_input,
-                )
-                if attn_out_tail is not None:
-                    h_tail = hidden_states[-1:].contiguous()
-                    inj_tail = injection[-1:].contiguous()
-                    h_tail, mlp_in_tail, mlp_inj_tail = last_layer.mlp_hyper_connection.combine_and_mix(
-                        h_tail, attn_out_tail, inj_tail
+                    mlp_out = last_layer.mlp(mlp_in)
+                    _, sample_hidden_states, _ = self.hyper_connection_mixer.combine_and_mix(
+                        hidden_states, mlp_out, injection
                     )
-                    mlp_out_tail = last_layer.mlp(mlp_in_tail)
-                    _, sample_tail, _ = self.hyper_connection_mixer.combine_and_mix(
-                        h_tail, mlp_out_tail, mlp_inj_tail
-                    )
-                    sample_hidden_states = torch.zeros(
-                        (full_num_tokens, self.config.hidden_size),
-                        dtype=sample_tail.dtype,
-                        device=sample_tail.device,
-                    )
-                    sample_hidden_states[-1:] = sample_tail
+                    if sample_hidden_states.shape[0] != full_num_tokens:
+                        padded = torch.zeros(
+                            (full_num_tokens, self.config.hidden_size),
+                            dtype=sample_hidden_states.dtype,
+                            device=sample_hidden_states.device,
+                        )
+                        padded[-1:] = sample_hidden_states[-1:]
+                        return padded
                     return sample_hidden_states
-                attn_out = last_layer.self_attn(hidden_states=block_input, positions=positions)
-                hidden_states, mlp_in, injection = last_layer.mlp_hyper_connection.combine_and_mix(
-                    hidden_states, attn_out, injection
-                )
-                mlp_out = last_layer.mlp(mlp_in)
-                _, sample_hidden_states, _ = self.hyper_connection_mixer.combine_and_mix(
-                    hidden_states, mlp_out, injection
-                )
-                return sample_hidden_states
+                finally:
+                    if deferred_flush_active and fwd_meta_ref is not None:
+                        fwd_meta_ref.pop("__qwen4_deferred_flush__", None)
 
         output = super().forward(
             input_ids,

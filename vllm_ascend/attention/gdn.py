@@ -63,6 +63,56 @@ from vllm_ascend.utils import npu_stream_switch
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
 _GDN_BA_STREAM: torch.npu.Stream | None = None
+_COMPRESSED_GDN_META_CACHE: dict[int, object] = {}
+_COMPRESSED_GDN_QSL_CACHE: dict[tuple[int, torch.dtype, int], torch.Tensor] = {}
+_COMPRESSED_GDN_FALSE_BOOL_CACHE: dict[int, torch.Tensor] = {}
+
+
+def _get_compressed_gdn_chunk_meta(orig_chunk: object, num_tokens: int) -> object:
+    cached = _COMPRESSED_GDN_META_CACHE.get(num_tokens)
+    if cached is not None:
+        return cached
+    c32 = tuple(v for c in range((num_tokens + 31) // 32) for v in (0, c))
+    c64 = tuple(v for c in range((num_tokens + 63) // 64) for v in (0, c))
+    meta = type(orig_chunk)(
+        cu_seqlens_host=(0, num_tokens),
+        chunk_indices_chunk64_host=c64,
+        chunk_indices_chunk64=None,
+        chunk_offsets_chunk64=None,
+        update_chunk_offsets_chunk64=None,
+        final_chunk_indices_chunk64=None,
+        chunk_indices_large_block=None,
+        block_indices_cumsum=None,
+        num_decodes=0,
+        cu_seqlens_kern=(0, num_tokens),
+        keep_meta=None,
+        head_sharded_pcp=False,
+        chunk_indices_chunk32_host=c32,
+    )
+    _COMPRESSED_GDN_META_CACHE[num_tokens] = meta
+    return meta
+
+
+def _get_compressed_gdn_qsl(num_tokens: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    key = (num_tokens, dtype, device.index or 0)
+    cached = _COMPRESSED_GDN_QSL_CACHE.get(key)
+    if cached is not None:
+        return cached
+    t = torch.tensor([0, num_tokens], dtype=dtype, device=device)
+    _COMPRESSED_GDN_QSL_CACHE[key] = t
+    return t
+
+
+def _get_compressed_gdn_false_bool(device: torch.device) -> torch.Tensor:
+    dev_idx = device.index or 0
+    cached = _COMPRESSED_GDN_FALSE_BOOL_CACHE.get(dev_idx)
+    if cached is not None:
+        return cached
+    t = torch.zeros((1,), dtype=torch.bool, device=device)
+    _COMPRESSED_GDN_FALSE_BOOL_CACHE[dev_idx] = t
+    return t
+
+
 _GDN_LAZY_MXFP8_CACHE: dict[int, tuple[int, tuple[int, ...], torch.Tensor, torch.Tensor]] = {}
 
 
@@ -855,7 +905,15 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     False,
                 )
         else:
-            if metadata is not None and getattr(metadata, "num_actual_tokens", -1) == num_tokens:
+            fwd_meta_dict = get_forward_context().attn_metadata
+            if isinstance(fwd_meta_dict, list):
+                fwd_meta_dict = fwd_meta_dict[0]
+            is_deferred_flush_alloc = isinstance(fwd_meta_dict, dict) and bool(
+                fwd_meta_dict.get("__qwen4_deferred_flush__", False)
+            )
+            if metadata is not None and (
+                is_deferred_flush_alloc or getattr(metadata, "num_actual_tokens", -1) >= num_tokens
+            ):
                 core_attn_out = torch.empty(
                     (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
                     dtype=hidden_states.dtype,
@@ -953,6 +1011,21 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         self_kv_cache = self.kv_cache
         ssm_state = self_kv_cache[1]
         num_actual_tokens = attn_metadata.num_actual_tokens
+        fwd_ctx_meta = get_forward_context().attn_metadata
+        if isinstance(fwd_ctx_meta, list):
+            fwd_ctx_meta = fwd_ctx_meta[0]
+        is_deferred_flush = isinstance(fwd_ctx_meta, dict) and bool(
+            fwd_ctx_meta.get("__qwen4_deferred_flush__", False)
+        )
+        is_compressed_prefill = (
+            (is_deferred_flush or mixed_qkv.shape[0] < num_actual_tokens)
+            and attn_metadata.num_prefills == 1
+            and attn_metadata.num_decodes == 0
+            and not has_spec_decode
+            and get_pcp_group().world_size == 1
+        )
+        if is_compressed_prefill:
+            num_actual_tokens = mixed_qkv.shape[0]
 
         mixed_qkv = mixed_qkv[:num_actual_tokens]
         b = b[:num_actual_tokens]
@@ -1119,6 +1192,12 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                         cache_indices_opt = cache_indices_opt[num_decodes:]
                         if initial_state_mode_opt is not None:
                             initial_state_mode_opt = initial_state_mode_opt[num_decodes:]
+                    if is_compressed_prefill:
+                        query_start_loc_opt = _get_compressed_gdn_qsl(
+                            num_actual_tokens, query_start_loc_opt.dtype, query_start_loc_opt.device
+                        )
+                        if is_deferred_flush and initial_state_mode_opt is not None:
+                            initial_state_mode_opt = _get_compressed_gdn_false_bool(initial_state_mode_opt.device)
                     mixed_qkv_non_spec_output = causal_conv1d_fn(
                         mixed_qkv_non_spec,
                         conv_weights_T,
@@ -1338,9 +1417,21 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         # 2.3: Process the remaining part
         if attn_metadata.num_prefills > 0:
-            prefill_query_start_loc = attn_metadata.prefill_query_start_loc
+            prefill_query_start_loc = (
+                _get_compressed_gdn_qsl(
+                    num_actual_tokens,
+                    attn_metadata.prefill_query_start_loc.dtype,
+                    attn_metadata.prefill_query_start_loc.device,
+                )
+                if is_compressed_prefill
+                else attn_metadata.prefill_query_start_loc
+            )
             prefill_state_indices = attn_metadata.prefill_state_indices
-            prefill_has_initial_state = attn_metadata.prefill_has_initial_state
+            prefill_has_initial_state = (
+                _get_compressed_gdn_false_bool(attn_metadata.prefill_has_initial_state.device)
+                if (is_compressed_prefill and is_deferred_flush)
+                else attn_metadata.prefill_has_initial_state
+            )
             assert prefill_query_start_loc is not None
             assert prefill_state_indices is not None
             assert prefill_has_initial_state is not None
@@ -1422,7 +1513,11 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     beta=beta_non_spec,
                     initial_state=initial_state,
                     scale=key_non_spec.shape[-1] ** -0.5,
-                    prebuilt_meta=attn_metadata.non_spec_prefill_metadata.chunk,
+                    prebuilt_meta=(
+                        _get_compressed_gdn_chunk_meta(attn_metadata.non_spec_prefill_metadata.chunk, num_actual_tokens)
+                        if is_compressed_prefill
+                        else attn_metadata.non_spec_prefill_metadata.chunk
+                    ),
                     fused_fwd=fla_gdn_prefill_op,
                 )
                 scatter_ssm_states_(

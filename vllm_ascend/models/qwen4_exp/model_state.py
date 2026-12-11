@@ -81,6 +81,27 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
 
     def prepare_inputs(self, input_batch: Any, req_states: Any) -> dict[str, Any]:
         model_inputs = super().prepare_inputs(input_batch, req_states)
+        lm = getattr(self.model, "language_model", None)
+        backbone = getattr(lm, "model", None) if lm is not None else getattr(self.model, "model", None)
+        if backbone is not None:
+            hint = None
+            if (
+                int(getattr(input_batch, "num_reqs", 0)) == 1
+                and hasattr(input_batch, "req_ids")
+                and hasattr(input_batch, "prefill_len_np")
+                and hasattr(input_batch, "num_computed_prefill_tokens_np")
+                and hasattr(input_batch, "num_scheduled_tokens")
+                and hasattr(input_batch, "is_prefilling_np")
+                and bool(input_batch.is_prefilling_np[0])
+                and int(getattr(input_batch, "num_draft_tokens", 0)) == 0
+            ):
+                req_id = input_batch.req_ids[0]
+                prefill_len = int(input_batch.prefill_len_np[0])
+                computed = int(input_batch.num_computed_prefill_tokens_np[0])
+                scheduled = int(input_batch.num_scheduled_tokens[0])
+                is_final = (computed + scheduled) >= prefill_len
+                hint = (req_id, prefill_len, computed, scheduled, is_final)
+            backbone._prefill_step_hint = hint
         # Qwen4Exp expands text positions to three MRoPE axes. Prepare the
         # same positions passed to forward to avoid a replay-unsafe QSA gather.
         positions = model_inputs.get("positions", input_batch.positions)
@@ -107,6 +128,10 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
 
     def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
         model_inputs = super().prepare_dummy_inputs(num_reqs, num_tokens)
+        lm = getattr(self.model, "language_model", None)
+        backbone = getattr(lm, "model", None) if lm is not None else getattr(self.model, "model", None)
+        if backbone is not None:
+            backbone._prefill_step_hint = None
         positions = model_inputs.get("positions")
         if positions is not None:
             self.qsa_prepared_input_adapter.prepare_positions(positions, num_tokens)
@@ -123,7 +148,17 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         full_graph = cudagraph_mode == CUDAGraphMode.FULL
         with qsa_metadata_build_scope(full_graph=full_graph):
             metadata = super().prepare_attn(*args, **kwargs)
-        self.qsa_prepared_input_adapter.prepare_attention_metadata(metadata, full_graph=full_graph)
+        lm = getattr(self.model, "language_model", None)
+        backbone = getattr(lm, "model", None) if lm is not None else getattr(self.model, "model", None)
+        hint = getattr(backbone, "_prefill_step_hint", None) if backbone is not None else None
+        skip_qsa_prep = (
+            not full_graph
+            and hint is not None
+            and hint[1] > 8192
+            and not hint[4]
+        )
+        if not skip_qsa_prep:
+            self.qsa_prepared_input_adapter.prepare_attention_metadata(metadata, full_graph=full_graph)
         return metadata
 
     def _uses_global_mamba_pcp(self) -> bool:

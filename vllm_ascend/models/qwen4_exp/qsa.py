@@ -1401,6 +1401,300 @@ class AscendPCPQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
         return AscendPCPQSAIndexerBackend
 
 
+_QSA_COMPACT_PREFIX: dict[tuple[str, int], int] = {}
+_QSA_COMPACT_GRM_CACHE: dict[tuple[int, int], torch.Tensor] = {}
+_QSA_COMPACT_CU64_CACHE: dict[tuple[int, int], torch.Tensor] = {}
+
+
+def _clone_qsa_meta(orig: Any, **overrides: Any) -> Any:
+    cloned = copy(orig)
+    for k, v in overrides.items():
+        object.__setattr__(cloned, k, v)
+    return cloned
+
+
+def _save_and_clear_prepared_rope(layer: Any) -> tuple[Any, Any, Any]:
+    rot_emb = getattr(layer, "rotary_emb", None)
+    saved_rot = getattr(rot_emb, "_prepared_cos_sin", None) if rot_emb is not None else None
+    if rot_emb is not None and saved_rot is not None:
+        rot_emb._prepared_cos_sin = None
+    saved_layer_cs = getattr(layer, "_qsa_prepared_cos_sin", None)
+    if saved_layer_cs is not None:
+        layer._qsa_prepared_cos_sin = None
+    idx_rot = getattr(getattr(layer, "indexer", None), "rotary_emb", None)
+    saved_idx_rot = getattr(idx_rot, "_prepared_cos_sin", None) if idx_rot is not None else None
+    if idx_rot is not None and saved_idx_rot is not None:
+        idx_rot._prepared_cos_sin = None
+    return saved_rot, saved_layer_cs, saved_idx_rot
+
+
+def _restore_prepared_rope(layer: Any, saved_rope: tuple[Any, Any, Any]) -> None:
+    saved_rot, saved_layer_cs, saved_idx_rot = saved_rope
+    rot_emb = getattr(layer, "rotary_emb", None)
+    if rot_emb is not None and saved_rot is not None:
+        rot_emb._prepared_cos_sin = saved_rot
+    if saved_layer_cs is not None:
+        layer._qsa_prepared_cos_sin = saved_layer_cs
+    idx_rot = getattr(getattr(layer, "indexer", None), "rotary_emb", None)
+    if idx_rot is not None and saved_idx_rot is not None:
+        idx_rot._prepared_cos_sin = saved_idx_rot
+
+
+def _enter_qsa_compact_metadata(
+    layer: Any,
+    rows: int,
+    metadata: dict[str, Any],
+) -> tuple[tuple[Any, Any, Any, tuple[Any, Any, Any]] | None, list[tuple[tuple[str, int], int]]]:
+    """Swap in zero-hole compacted QSA metadata for compressed/deferred prefill & matching decode."""
+    main_key = layer.layer_name
+    side_key = layer.indexer.raw_key_cache.prefix
+    comp_key = layer.indexer.compressed_key_cache.prefix
+    main_meta = metadata.get(main_key)
+    side_meta = metadata.get(side_key)
+    comp_meta = metadata.get(comp_key)
+    if main_meta is None or side_meta is None or comp_meta is None:
+        return None, []
+    if getattr(side_meta, "pcp_context", None) is not None:
+        return None, []
+    orig_num_tokens = int(main_meta.num_actual_tokens)
+    num_prefills = int(getattr(comp_meta, "num_prefills", 0))
+    num_decodes = int(getattr(comp_meta, "num_decodes", 0))
+    is_deferred = bool(metadata.get("__qwen4_deferred_flush__", False))
+
+    if not is_deferred and rows == orig_num_tokens and not _QSA_COMPACT_PREFIX:
+        return None, []
+
+    # Case 1: Single-request pure prefill chunk (or single deferred flush across chunks).
+    if num_prefills == 1 and num_decodes == 0 and comp_meta.seq_lens.shape[0] == 1:
+        first_blk = int(main_meta.block_table[0, 0].item())
+        if first_blk <= 0:
+            return None, []
+        req_key = (main_key, first_blk)
+        orig_seq_len = int(side_meta.seq_lens[0].item())
+        is_first_chunk = True if is_deferred else (orig_seq_len == orig_num_tokens)
+        if not is_deferred and is_first_chunk and rows == orig_num_tokens:
+            _QSA_COMPACT_PREFIX.pop(req_key, None)
+            return None, []
+        if is_deferred or rows < orig_num_tokens or (not is_first_chunk and req_key in _QSA_COMPACT_PREFIX):
+            comp_prefix = 0 if is_first_chunk else _QSA_COMPACT_PREFIX.get(req_key, 0)
+            comp_seq_len = comp_prefix + rows
+            device = main_meta.block_table.device
+            comp_pos = torch.arange(
+                comp_prefix, comp_seq_len, dtype=side_meta.logical_positions.dtype, device=device
+            )
+            t2r = torch.zeros((rows,), dtype=side_meta.token_to_req.dtype, device=device)
+            qsl = torch.tensor([0, rows], dtype=side_meta.query_start_loc.dtype, device=device)
+            seq_lens_t = torch.tensor([comp_seq_len], dtype=side_meta.seq_lens.dtype, device=device)
+            main_block_size = _qsa_cache_store_view(layer.kv_cache[0]).shape[1]
+            comp_block_size = layer.indexer.compressed_key_cache.kv_cache.shape[1]
+            compress_ratio = layer.indexer.compress_ratio
+            main_slots = qsa_indexer._logical_to_physical_qsa_slots(
+                main_meta.block_table[:1], t2r, comp_pos, main_block_size
+            ).to(main_meta.slot_mapping.dtype)
+            raw_slots = qsa_indexer.circular_qsa_slot_mapping(
+                side_meta.block_table[:1], t2r, comp_pos, compress_ratio, qsl
+            )
+            comp_slots = qsa_indexer.compressed_qsa_slot_mapping(
+                comp_meta.block_table[:1], t2r, comp_pos, comp_block_size, compress_ratio
+            )
+            orig_plan = getattr(main_meta, "qsa_request_plan", None)
+            if (
+                rows >= 8
+                and rows % 8 == 0
+                and orig_plan is not None
+                and len(getattr(orig_plan, "prepared_union_batches", ())) >= 1
+            ):
+                orig_prep = orig_plan.prepared_union_batches[0]
+                raw_plan = build_qsa_request_plan(
+                    torch.tensor([0, rows], dtype=torch.int32),
+                    rows,
+                    torch.tensor([True]),
+                )
+                dev_key = (rows, device.index or 0)
+                grm = _QSA_COMPACT_GRM_CACHE.get(dev_key)
+                if grm is None:
+                    grm = torch.arange(rows, dtype=torch.int32, device=device).view(rows // 8, 8)
+                    _QSA_COMPACT_GRM_CACHE[dev_key] = grm
+                cu64 = _QSA_COMPACT_CU64_CACHE.get(dev_key)
+                if cu64 is None:
+                    cu64 = torch.tensor([0, rows], dtype=torch.int64, device=device)
+                    _QSA_COMPACT_CU64_CACHE[dev_key] = cu64
+                prep = replace(
+                    orig_prep,
+                    visible_lengths=(comp_pos + 1).to(orig_prep.visible_lengths.dtype),
+                    cu_q=cu64,
+                    seq_lens=seq_lens_t,
+                    block_table=main_meta.block_table[:1],
+                    group_row_map=grm,
+                    max_query_length=rows,
+                )
+                req_plan = replace(raw_plan, prepared_union_batches=(prep,))
+            else:
+                req_plan = None
+            proxy_main = _clone_qsa_meta(
+                main_meta,
+                num_actual_tokens=rows,
+                slot_mapping=main_slots,
+                block_table=main_meta.block_table[:1],
+                max_query_len=rows,
+                qsa_request_plan=req_plan,
+                qsa_request_cu_q=qsl,
+                qsa_gbsa_metadata=None,
+            )
+            proxy_side = _clone_qsa_meta(
+                side_meta,
+                num_actual_tokens=rows,
+                block_table=side_meta.block_table[:1],
+                token_to_req=t2r,
+                query_start_loc=qsl,
+                logical_positions=comp_pos,
+                seq_lens=seq_lens_t,
+                slot_mapping=raw_slots,
+                num_prefills=1,
+                num_decodes=0,
+                max_query_len=rows,
+                max_seq_len=comp_seq_len,
+                pcp_context=None,
+            )
+            proxy_comp = _clone_qsa_meta(
+                comp_meta,
+                num_actual_tokens=rows,
+                block_table=comp_meta.block_table[:1],
+                token_to_req=t2r,
+                query_start_loc=qsl,
+                logical_positions=comp_pos,
+                seq_lens=seq_lens_t,
+                slot_mapping=comp_slots,
+                num_prefills=1,
+                num_decodes=0,
+                max_query_len=rows,
+                max_seq_len=comp_seq_len,
+                pcp_context=None,
+                qsa_compressed_lengths=None,
+                qsa_residual_lengths=None,
+                qsa_cu_seqlens_q=None,
+                qsa_score_weights=None,
+                qsa_lightning_v2_metadata=None,
+                qsa_num_live_tokens=rows,
+            )
+            saved_rope = _save_and_clear_prepared_rope(layer)
+            saved = (main_meta, side_meta, comp_meta, saved_rope)
+            metadata[main_key] = proxy_main
+            metadata[side_key] = proxy_side
+            metadata[comp_key] = proxy_comp
+            return saved, [(req_key, comp_seq_len)]
+        return None, []
+
+    # Case 2: Pure decode step where one or more requests had compacted prefill caches.
+    if num_prefills == 0 and num_decodes >= 1 and rows == num_decodes and _QSA_COMPACT_PREFIX:
+        blks = [int(main_meta.block_table[r, 0].item()) for r in range(num_decodes)]
+        if not any(b > 0 and (main_key, b) in _QSA_COMPACT_PREFIX for b in blks):
+            return None, []
+        device = main_meta.block_table.device
+        orig_pos_list = side_meta.logical_positions[:rows].tolist()
+        orig_seq_list = side_meta.seq_lens[:num_decodes].tolist()
+        new_pos: list[int] = []
+        new_seq: list[int] = []
+        updates: list[tuple[tuple[str, int], int]] = []
+        for r, blk in enumerate(blks):
+            req_key = (main_key, blk)
+            if blk > 0 and req_key in _QSA_COMPACT_PREFIX:
+                cp = _QSA_COMPACT_PREFIX[req_key]
+                new_pos.append(cp)
+                new_seq.append(cp + 1)
+                updates.append((req_key, cp + 1))
+            else:
+                new_pos.append(int(orig_pos_list[r]))
+                new_seq.append(int(orig_seq_list[r]))
+        comp_pos = torch.tensor(new_pos, dtype=side_meta.logical_positions.dtype, device=device)
+        seq_lens_t = torch.tensor(new_seq, dtype=side_meta.seq_lens.dtype, device=device)
+        t2r = side_meta.token_to_req[:rows]
+        qsl = side_meta.query_start_loc[: num_decodes + 1]
+        main_block_size = _qsa_cache_store_view(layer.kv_cache[0]).shape[1]
+        comp_block_size = layer.indexer.compressed_key_cache.kv_cache.shape[1]
+        compress_ratio = layer.indexer.compress_ratio
+        main_slots = qsa_indexer._logical_to_physical_qsa_slots(
+            main_meta.block_table[:num_decodes], t2r, comp_pos, main_block_size
+        ).to(main_meta.slot_mapping.dtype)
+        raw_slots = qsa_indexer.circular_qsa_slot_mapping(
+            side_meta.block_table[:num_decodes], t2r, comp_pos, compress_ratio, qsl
+        )
+        comp_slots = qsa_indexer.compressed_qsa_slot_mapping(
+            comp_meta.block_table[:num_decodes], t2r, comp_pos, comp_block_size, compress_ratio
+        )
+        max_sl = max(new_seq)
+        proxy_main = _clone_qsa_meta(
+            main_meta,
+            num_actual_tokens=rows,
+            slot_mapping=main_slots,
+            block_table=main_meta.block_table[:num_decodes],
+            max_query_len=1,
+            qsa_request_plan=None,
+            qsa_request_cu_q=None,
+            qsa_gbsa_metadata=None,
+        )
+        proxy_side = _clone_qsa_meta(
+            side_meta,
+            num_actual_tokens=rows,
+            block_table=side_meta.block_table[:num_decodes],
+            token_to_req=t2r,
+            query_start_loc=qsl,
+            logical_positions=comp_pos,
+            seq_lens=seq_lens_t,
+            slot_mapping=raw_slots,
+            num_prefills=0,
+            num_decodes=num_decodes,
+            max_query_len=1,
+            max_seq_len=max_sl,
+            pcp_context=None,
+        )
+        proxy_comp = _clone_qsa_meta(
+            comp_meta,
+            num_actual_tokens=rows,
+            block_table=comp_meta.block_table[:num_decodes],
+            token_to_req=t2r,
+            query_start_loc=qsl,
+            logical_positions=comp_pos,
+            seq_lens=seq_lens_t,
+            slot_mapping=comp_slots,
+            num_prefills=0,
+            num_decodes=num_decodes,
+            max_query_len=1,
+            max_seq_len=max_sl,
+            pcp_context=None,
+            qsa_compressed_lengths=None,
+            qsa_residual_lengths=None,
+            qsa_cu_seqlens_q=None,
+            qsa_score_weights=None,
+            qsa_lightning_v2_metadata=None,
+            qsa_num_live_tokens=rows,
+        )
+        saved = (main_meta, side_meta, comp_meta, (None, None, None))
+        metadata[main_key] = proxy_main
+        metadata[side_key] = proxy_side
+        metadata[comp_key] = proxy_comp
+        return saved, updates
+
+    return None, []
+
+
+def _exit_qsa_compact_metadata(
+    layer: Any,
+    metadata: dict[str, Any],
+    saved: tuple[Any, Any, Any, tuple[Any, Any, Any]] | None,
+    updates: list[tuple[tuple[str, int], int]],
+    commit: bool,
+) -> None:
+    if saved is not None:
+        metadata[layer.layer_name] = saved[0]
+        metadata[layer.indexer.raw_key_cache.prefix] = saved[1]
+        metadata[layer.indexer.compressed_key_cache.prefix] = saved[2]
+        _restore_prepared_rope(layer, saved[3])
+    if commit:
+        for req_key, new_prefix in updates:
+            _QSA_COMPACT_PREFIX[req_key] = new_prefix
+
+
 class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
     """Qwen4Exp QSA owner bound to the Ascend implementation."""
 
@@ -1485,7 +1779,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor | None:
-        """Exact final-layer prefill: update full KV caches, compute attention only for the last token."""
+        """Final-layer prefill: update KV caches, compute attention only for the last token."""
         if (
             torch.compiler.is_compiling()
             or not self.attn_output_gate
@@ -1493,7 +1787,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             or not self.fuse_indexer_projection
             or hidden_states.device.type != "npu"
             or hidden_states.ndim != 2
-            or hidden_states.shape[0] < 512
+            or hidden_states.shape[0] < 64
             or self.indexer.skip_topk
             or not can_share_qsa_quant_input(hidden_states)
         ):
@@ -1503,6 +1797,20 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             metadata = metadata[0]
         if not isinstance(metadata, dict) or not _qsa_cache_is_bound(self.kv_cache):
             return None
+        saved, updates = _enter_qsa_compact_metadata(self, hidden_states.shape[0], metadata)
+        out = None
+        try:
+            out = self._forward_prefill_kv_and_tail_core(positions, hidden_states, metadata)
+            return out
+        finally:
+            _exit_qsa_compact_metadata(self, metadata, saved, updates, commit=(out is not None))
+
+    def _forward_prefill_kv_and_tail_core(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        metadata: dict[str, Any],
+    ) -> torch.Tensor | None:
         main_metadata = metadata.get(self.layer_name)
         side_metadata = metadata.get(self.indexer.raw_key_cache.prefix)
         compressed_metadata = metadata.get(self.indexer.compressed_key_cache.prefix)
@@ -1746,6 +2054,44 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             if gate is not None:
                 gate.zero_()
             return
+        if not _qsa_cache_is_bound(self.kv_cache):
+            raise RuntimeError("QSA main K/V cache is not bound")
+        saved, updates = _enter_qsa_compact_metadata(self, hidden_states.shape[0], metadata)
+        ok = False
+        try:
+            self._run_qsa_core(
+                hidden_states,
+                positions,
+                query,
+                key,
+                value,
+                output,
+                metadata,
+                qkv=qkv,
+                gate=gate,
+                prepared_input=prepared_input,
+                fused_projection=fused_projection,
+                index_projection=index_projection,
+            )
+            ok = True
+        finally:
+            _exit_qsa_compact_metadata(self, metadata, saved, updates, commit=ok)
+
+    def _run_qsa_core(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        query: torch.Tensor | None,
+        key: torch.Tensor | None,
+        value: torch.Tensor | None,
+        output: torch.Tensor,
+        metadata: dict[str, Any],
+        qkv: torch.Tensor | None = None,
+        gate: torch.Tensor | None = None,
+        prepared_input: PreparedLinearInput | None = None,
+        fused_projection: torch.Tensor | None = None,
+        index_projection: torch.Tensor | None = None,
+    ) -> None:
         main_metadata = metadata[self.layer_name]
         if not _qsa_cache_is_bound(self.kv_cache):
             raise RuntimeError("QSA main K/V cache is not bound")
