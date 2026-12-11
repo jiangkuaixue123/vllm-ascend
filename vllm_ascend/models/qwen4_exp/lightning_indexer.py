@@ -122,30 +122,103 @@ def qsa_select_paged_tokens_lightning_v2(
         cmp_ratio=compress_ratio,
     )
     block_topk = token_topk // compress_ratio
-    # MRV2 prepares one schedule outside the layer loop. A caller that trims
-    # the query further must regenerate it for the new boundary instead.
-    metadata = getattr(attn_metadata, "qsa_lightning_v2_metadata", None)
-    if metadata is None or rows != prepared_rows:
-        metadata = torch.ops.cann_ops_transformer.lightning_indexer_metadata(
+    max_seq_len = int(getattr(attn_metadata, "max_seq_len", 0))
+    use_grouped_g8 = (
+        not torch.compiler.is_compiling()
+        and requests == 1
+        and int(getattr(attn_metadata, "num_prefills", 0)) == 1
+        and int(getattr(attn_metadata, "num_decodes", 0)) == 0
+        and compress_ratio == 4
+        and rows >= 512
+        and rows % 8 == 0
+        and rows == int(getattr(attn_metadata, "max_query_len", 0))
+        and max_seq_len % 4 == 0
+        and max_seq_len >= rows + token_topk
+        and main_source_row_map is None
+    )
+    if use_grouped_g8:
+        # Pool each 8-token GBSA union group (UNION_SIZE=8) into one query and
+        # score against compressed keys at 1:1 compressed resolution (S_q=rows//4,
+        # cmp_ratio=1). Odd rows (2g+1) align causally to compressed block
+        # chunk_start//4 + 2g + 1; broadcast across the 8 union lanes and mask
+        # out any block >= (pos + 1) // 4 so tail handling & causality stay exact.
+        q_groups_8 = rows // 8
+        q_groups_4 = rows // 4
+        # Select center query (lane 4) of each 8-token union group instead of
+        # averaging post-RoPE vectors, avoiding high-frequency RoPE phase cancellation.
+        q_center_8 = query[4::8]
+        q_for_li = (
+            q_center_8.unsqueeze(1)
+            .expand(q_groups_8, 2, query.shape[1], query.shape[2])
+            .reshape(q_groups_4, query.shape[1], query.shape[2])
+            .contiguous()
+        )
+        w_for_li = weights[:q_groups_4, : query.shape[1]].contiguous()
+        cu_q_li = torch.tensor([0, q_groups_4], dtype=cu_seqlens_q.dtype, device=query.device)
+        grouped_common = dict(
+            cu_seqlens_q=cu_q_li,
+            seqused_k=compressed_lengths,
+            cmp_residual_k=None,
+            layout_q="TND",
+            layout_k="PA_BBND",
+            mask_mode=3,
+            cmp_ratio=1,
+        )
+        grouped_meta = torch.ops.cann_ops_transformer.lightning_indexer_metadata(
             query.shape[1],
             1,
             _HEAD_DIM,
             block_topk,
-            batch_size=requests,
+            batch_size=1,
+            **grouped_common,
+        )
+        groups_4, _ = torch.ops.cann_ops_transformer.lightning_indexer(
+            q_for_li,
+            compressed_key_cache,
+            w_for_li,
+            block_topk,
+            block_table=attn_metadata.block_table[:1],
+            metadata=grouped_meta,
+            return_value=0,
+            **grouped_common,
+        )
+        g8 = groups_4.squeeze(1)[1::2]
+        groups_2d = (
+            g8.unsqueeze(1)
+            .expand(q_groups_8, 8, block_topk)
+            .reshape(rows, block_topk)
+            .contiguous()
+        )
+        max_complete_block = (attn_metadata.logical_positions[:rows] + 1).div(
+            compress_ratio, rounding_mode="floor"
+        ).to(groups_2d.dtype)
+        groups_2d.masked_fill_(groups_2d >= max_complete_block.unsqueeze(1), -1)
+    else:
+        # MRV2 prepares one schedule outside the layer loop. A caller that trims
+        # the query further must regenerate it for the new boundary instead.
+        metadata = getattr(attn_metadata, "qsa_lightning_v2_metadata", None)
+        if metadata is None or rows != prepared_rows:
+            metadata = torch.ops.cann_ops_transformer.lightning_indexer_metadata(
+                query.shape[1],
+                1,
+                _HEAD_DIM,
+                block_topk,
+                batch_size=requests,
+                **common,
+            )
+        groups, _ = torch.ops.cann_ops_transformer.lightning_indexer(
+            query,
+            compressed_key_cache,
+            weights,
+            block_topk,
+            block_table=attn_metadata.block_table[:requests],
+            metadata=metadata,
+            return_value=0,
             **common,
         )
-    groups, _ = torch.ops.cann_ops_transformer.lightning_indexer(
-        query,
-        compressed_key_cache,
-        weights,
-        block_topk,
-        block_table=attn_metadata.block_table[:requests],
-        metadata=metadata,
-        return_value=0,
-        **common,
-    )
+        groups_2d = groups.squeeze(1)
     pack_args = (
-        groups.squeeze(1),
+        groups_2d,
         attn_metadata.logical_positions[:rows],
         lengths,
         attn_metadata.token_to_req[:rows],
