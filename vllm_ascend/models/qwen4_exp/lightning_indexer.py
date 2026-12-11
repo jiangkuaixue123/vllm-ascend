@@ -164,11 +164,12 @@ def qsa_select_paged_tokens_lightning_v2(
             mask_mode=3,
             cmp_ratio=1,
         )
+        sel_topk = min(block_topk, 256)
         grouped_meta = torch.ops.cann_ops_transformer.lightning_indexer_metadata(
             query.shape[1],
             1,
             _HEAD_DIM,
-            block_topk,
+            sel_topk,
             batch_size=1,
             **grouped_common,
         )
@@ -176,23 +177,27 @@ def qsa_select_paged_tokens_lightning_v2(
             q_for_li,
             compressed_key_cache,
             w_for_li,
-            block_topk,
+            sel_topk,
             block_table=attn_metadata.block_table[:1],
             metadata=grouped_meta,
             return_value=0,
             **grouped_common,
         )
         g8 = groups_4.squeeze(1)[1::2]
-        groups_2d = (
+        g8_exp = (
             g8.unsqueeze(1)
-            .expand(q_groups_8, 8, block_topk)
-            .reshape(rows, block_topk)
-            .contiguous()
+            .expand(q_groups_8, 8, sel_topk)
+            .reshape(rows, sel_topk)
         )
         max_complete_block = (attn_metadata.logical_positions[:rows] + 1).div(
             compress_ratio, rounding_mode="floor"
-        ).to(groups_2d.dtype)
-        groups_2d.masked_fill_(groups_2d >= max_complete_block.unsqueeze(1), -1)
+        ).to(g8.dtype)
+        g8_masked = g8_exp.masked_fill(g8_exp >= max_complete_block.unsqueeze(1), -1)
+        if sel_topk == block_topk:
+            groups_2d = g8_masked.contiguous()
+        else:
+            groups_2d = torch.full((rows, block_topk), -1, dtype=g8.dtype, device=query.device)
+            groups_2d[:, :sel_topk] = g8_masked
     else:
         # MRV2 prepares one schedule outside the layer loop. A caller that trims
         # the query further must regenerate it for the new boundary instead.
