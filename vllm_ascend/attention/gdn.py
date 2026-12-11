@@ -63,6 +63,57 @@ from vllm_ascend.utils import npu_stream_switch
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
 _GDN_BA_STREAM: torch.npu.Stream | None = None
+_GDN_LAZY_MXFP8_CACHE: dict[int, tuple[int, tuple[int, ...], torch.Tensor, torch.Tensor]] = {}
+
+
+def _gdn_lazy_mxfp8_linear(linear_layer: nn.Module, x: torch.Tensor) -> torch.Tensor | None:
+    """Use Ascend 950DT MXFP8 QuantBatchMatmulV3 for large eager prefill BF16 in_proj_qkvz."""
+    if (
+        torch.compiler.is_compiling()
+        or x.ndim != 2
+        or x.shape[0] < 512
+        or x.dtype != torch.bfloat16
+        or x.device.type != "npu"
+        or getattr(linear_layer, "tp_size", 1) != 1
+        or getattr(linear_layer, "bias", None) is not None
+    ):
+        return None
+    weight = getattr(linear_layer, "weight", None)
+    if (
+        not isinstance(weight, torch.Tensor)
+        or weight.ndim != 2
+        or weight.dtype != torch.bfloat16
+        or weight.device != x.device
+        or weight.shape[0] % 32 != 0
+        or weight.shape[1] % 64 != 0
+        or weight.shape[1] != x.shape[1]
+    ):
+        return None
+    w_id = id(weight)
+    cached = _GDN_LAZY_MXFP8_CACHE.get(w_id)
+    w_ptr = weight.data_ptr()
+    w_shape = tuple(weight.shape)
+    if cached is None or cached[0] != w_ptr or cached[1] != w_shape:
+        w_det = weight.detach()
+        if torch_npu.get_npu_format(w_det) != 2:
+            w_det = torch_npu.npu_format_cast(w_det, 2)
+        wq, ws = torch_npu.npu_dynamic_mx_quant(w_det.contiguous(), dst_type=torch.float8_e4m3fn)
+        w_nz = torch_npu.npu_format_cast(wq.transpose(0, 1).contiguous(), 29, customize_dtype=torch.float8_e4m3fn)
+        ws_t = ws.transpose(0, 1).contiguous()
+        _GDN_LAZY_MXFP8_CACHE[w_id] = (w_ptr, w_shape, w_nz, ws_t)
+    else:
+        _, _, w_nz, ws_t = cached
+    qx, xs = torch_npu.npu_dynamic_mx_quant(x.contiguous(), dst_type=torch.float8_e4m3fn)
+    return torch_npu.npu_quant_matmul(
+        qx,
+        w_nz,
+        ws_t,
+        scale_dtype=torch_npu.float8_e8m0fnu,
+        pertoken_scale=xs,
+        pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
+        output_dtype=x.dtype,
+        group_sizes=[1, 1, 32],
+    )
 
 
 def _gdn_ba_stream() -> torch.npu.Stream:
@@ -592,7 +643,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 # Run in_proj_qkvz and in_proj_ba sequentially on the current stream:
                 # avoids Cube/HBM contention during prefill and avoids mutating the
                 # lazy module-global _GDN_BA_STREAM during short eager decode/check calls.
-                packed_qkvz, _ = self.in_proj_qkvz(hidden_states)
+                packed_qkvz = _gdn_lazy_mxfp8_linear(self.in_proj_qkvz, hidden_states)
+                if packed_qkvz is None:
+                    packed_qkvz, _ = self.in_proj_qkvz(hidden_states)
                 packed_ba, _ = self.in_proj_ba(hidden_states)
                 num_tokens = packed_qkvz.size(0)
             else:
