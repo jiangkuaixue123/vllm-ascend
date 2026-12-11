@@ -51,7 +51,7 @@ def fused_gdn_projection_prepare_kernel(
     tl.store(a + row * BA_WIDTH + ba_offsets, a_data, mask=ba_mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["tokens"])
 def _fused_gdn_projection_prepare_rows_kernel(
     qkv,
     b,
@@ -59,7 +59,7 @@ def _fused_gdn_projection_prepare_rows_kernel(
     core,
     packed,
     ba,
-    TOKENS: tl.constexpr,
+    tokens,
     PACK_STRIDE: tl.constexpr,
     BA_STRIDE: tl.constexpr,
     QKV_WIDTH: tl.constexpr,
@@ -67,15 +67,16 @@ def _fused_gdn_projection_prepare_rows_kernel(
     CORE_WIDTH: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    ZERO_CORE: tl.constexpr,
 ):
     row = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     feature = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
-    valid_row = row[:, None] < TOKENS
+    valid_row = row[:, None] < tokens
     qkv_mask = valid_row & (feature[None, :] < QKV_WIDTH)
     values = tl.load(packed + row[:, None] * PACK_STRIDE + feature[None, :], qkv_mask, 0)
     tl.store(qkv + row[:, None] * QKV_WIDTH + feature[None, :], values, qkv_mask)
-    # Initialize all rows, including padding, just as the original kernel does.
-    tl.store(core + row[:, None] * CORE_WIDTH + feature[None, :], 0.0, valid_row & (feature[None, :] < CORE_WIDTH))
+    if ZERO_CORE:
+        tl.store(core + row[:, None] * CORE_WIDTH + feature[None, :], 0.0, valid_row & (feature[None, :] < CORE_WIDTH))
     head = tl.arange(0, triton.next_power_of_2(V_HEADS))
     ba_mask = valid_row & (head[None, :] < V_HEADS) & (tl.program_id(1) == 0)
     b_values = tl.load(ba + row[:, None] * BA_STRIDE + head[None, :], ba_mask, 0)
@@ -91,6 +92,7 @@ def fused_gdn_prepare(
     num_v_heads: int,
     head_v_dim: int,
     core_attn_out: torch.Tensor | None = None,
+    zero_core: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Split packed QKVZ/BA projections and zero the padded GDN output.
 
@@ -136,8 +138,9 @@ def fused_gdn_prepare(
         raise ValueError("core_attn_out must be contiguous and match the expected shape, dtype, and device")
 
     if num_tokens > 0:
-        if num_tokens >= 32 and (qkv_width, num_v_heads) in ((5120, 24), (10240, 48)) and head_v_dim == 128:
-            _fused_gdn_projection_prepare_rows_kernel[(triton.cdiv(num_tokens, 8), triton.cdiv(qkv_width, 1024))](
+        if num_tokens >= 32 and 0 < num_v_heads <= 128 and qkv_width >= num_v_heads * head_v_dim:
+            block_m = 16 if num_tokens >= 256 else 8
+            _fused_gdn_projection_prepare_rows_kernel[(triton.cdiv(num_tokens, block_m), triton.cdiv(qkv_width, 1024))](
                 mixed_qkv,
                 b,
                 a,
@@ -150,8 +153,9 @@ def fused_gdn_prepare(
                 qkv_width,
                 num_v_heads,
                 num_v_heads * head_v_dim,
-                8,
+                block_m,
                 1024,
+                zero_core,
             )
             z = mixed_qkvz[:, qkv_width:].reshape(num_tokens, num_v_heads, head_v_dim)
             return mixed_qkv, z, b, a, core_attn_out

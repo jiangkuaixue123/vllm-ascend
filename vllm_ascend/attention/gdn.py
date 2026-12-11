@@ -589,7 +589,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             a = a.contiguous()
         else:
             if not self.gqa_interleaved_layout:
-                if torch.compiler.is_compiling():
+                if torch.compiler.is_compiling() or num_tokens > 256:
                     # Stream/event lifetime operations are eager-only and cannot
                     # be represented in the FX graph used for ACLGraph capture.
                     packed_qkvz, _ = self.in_proj_qkvz(hidden_states)
@@ -1444,8 +1444,12 @@ def qwen_gdn_packed_attention_core_norm_with_output(
     layer_name: str,
     is_prefill: bool,
 ) -> None:
-    layer = get_forward_context().no_compile_layers[layer_name]
+    fc = get_forward_context()
+    layer = fc.no_compile_layers[layer_name]
     qkv_width = (layer.key_dim * 2 + layer.value_dim) // layer.tp_size
+    meta_dict = fc.attn_metadata
+    layer_meta = meta_dict.get(layer_name) if isinstance(meta_dict, dict) else None
+    zero_core = not (layer_meta is not None and getattr(layer_meta, "num_actual_tokens", -1) == mixed_qkvz.shape[0])
     mixed_qkv, z, b, a, _ = fused_gdn_prepare(
         mixed_qkvz,
         mixed_ba,
@@ -1453,6 +1457,7 @@ def qwen_gdn_packed_attention_core_norm_with_output(
         layer.num_v_heads // layer.tp_size,
         layer.head_v_dim,
         core_attn_out=core_attn_out,
+        zero_core=zero_core,
     )
     layer._forward_core(mixed_qkv, b, a, core_attn_out, z=z)
 
