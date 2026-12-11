@@ -124,6 +124,71 @@ def _layer_norm_fwd_1pass_kernel_npu(
     tl.store(y_ptrs, y, mask=row_mask[:, None] & col_mask[None, :])
 
 
+@triton.heuristics({"HAS_BIAS": lambda args: args["B"] is not None})
+@triton.heuristics({"HAS_Z": lambda args: args["Z"] is not None})
+@triton.jit(do_not_specialize=["stride_x_row", "stride_y_row", "stride_z_row", "stride_z_token", "M", "N", "eps"])
+def _layer_norm_fwd_infer_rms_kernel_npu(
+    X,
+    Y,
+    W,
+    B,
+    Z,
+    stride_x_row,
+    stride_y_row,
+    stride_z_row,
+    stride_z_token,
+    M,
+    N,
+    eps,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    HAS_Z: tl.constexpr,
+    NORM_BEFORE_GATE: tl.constexpr,
+    ACTIVATION: tl.constexpr,
+    Z_HEADS: tl.constexpr,
+):
+    pid_m = tl.program_id(0)
+    group = tl.program_id(1)
+    W += group * N
+    if HAS_BIAS:
+        B += group * N
+    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = tl.arange(0, BLOCK_N)
+    row_mask = rows < M
+    col_mask = cols < N
+    w = tl.load(W + cols, mask=col_mask).to(tl.float32)
+    if HAS_BIAS:
+        b = tl.load(B + cols, mask=col_mask).to(tl.float32)
+    x_ptrs = X + rows[:, None] * stride_x_row + cols[None, :] + group * N
+    x = tl.load(x_ptrs, mask=row_mask[:, None] & col_mask[None, :]).to(tl.float32)
+    if HAS_Z:
+        if Z_HEADS:
+            z_offsets = (rows // Z_HEADS) * stride_z_token + (rows % Z_HEADS) * stride_z_row
+        else:
+            z_offsets = rows * stride_z_row
+        z_ptrs = Z + z_offsets[:, None] + cols[None, :] + group * N
+        z = tl.load(z_ptrs, mask=row_mask[:, None] & col_mask[None, :]).to(tl.float32)
+        if not NORM_BEFORE_GATE:
+            if ACTIVATION == 0:
+                x *= z * tl.sigmoid(z)
+            else:
+                x *= tl.sigmoid(z)
+    xbar = tl.where(col_mask[None, :], x, 0.0)
+    var = tl.sum(xbar * xbar, axis=1) / N
+    rstd = tl.rsqrt(var + eps)
+    y = (x * rstd[:, None]) * w[None, :]
+    if HAS_BIAS:
+        y += b[None, :]
+    if HAS_Z and NORM_BEFORE_GATE:
+        if ACTIVATION == 0:
+            y *= z * tl.sigmoid(z)
+        else:
+            y *= tl.sigmoid(z)
+    y_ptrs = Y + rows[:, None] * stride_y_row + cols[None, :] + group * N
+    tl.store(y_ptrs, y, mask=row_mask[:, None] & col_mask[None, :])
+
+
 def layer_norm_fwd_npu(
     x,
     weight,
@@ -157,9 +222,6 @@ def layer_norm_fwd_npu(
     else:
         out = torch.empty_like(x)
     assert out.stride(-1) == 1
-    mean = torch.empty((ngroups * M,), dtype=torch.float32, device=x.device) if not is_rms_norm else None
-    rstd = torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
-
     MAX_FUSED_SIZE = 65536 // x.element_size()
     BLOCK_N = min(MAX_FUSED_SIZE, triton.next_power_of_2(group_size))
     if group_size > BLOCK_N:
@@ -170,6 +232,29 @@ def layer_norm_fwd_npu(
 
     # Now grid is (num blocks over M, num groups)
     grid = (triton.cdiv(M, BLOCK_M), ngroups)
+    if is_rms_norm and not torch.is_grad_enabled():
+        _layer_norm_fwd_infer_rms_kernel_npu[grid](
+            x,
+            out,
+            weight,
+            bias,
+            z,
+            x.stride(0),
+            out.stride(0),
+            z.stride(-2) if z is not None else 0,
+            z.stride(0) if z is not None and z.ndim == 3 else 0,
+            M,
+            group_size,
+            eps,
+            Z_HEADS=z.shape[1] if z is not None and z.ndim == 3 else 0,
+            BLOCK_M=BLOCK_M,
+            BLOCK_N=BLOCK_N,
+            NORM_BEFORE_GATE=norm_before_gate,
+            ACTIVATION=_activation_id(activation),
+        )
+        return out, None, None
+    mean = torch.empty((ngroups * M,), dtype=torch.float32, device=x.device) if not is_rms_norm else None
+    rstd = torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
     _layer_norm_fwd_1pass_kernel_npu[grid](
         x,
         out,

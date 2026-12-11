@@ -170,7 +170,7 @@ def qsa_select_paged_tokens_lightning_v2(
             mask_mode=3,
             cmp_ratio=1,
         )
-        sel_topk = min(block_topk, 255)
+        sel_topk = min(block_topk, 127)
         grouped_meta = torch.ops.cann_ops_transformer.lightning_indexer_metadata(
             query.shape[1],
             1,
@@ -204,7 +204,9 @@ def qsa_select_paged_tokens_lightning_v2(
         else:
             groups_2d = torch.full((rows, block_topk), -1, dtype=g8.dtype, device=query.device)
             groups_2d[:, :sel_topk] = g8_masked
-        if sel_topk <= 255:
+        if sel_topk <= 127:
+            _G8_COMPACT_WIDTH[(out.data_ptr(), rows)] = 130
+        elif sel_topk <= 255:
             _G8_COMPACT_WIDTH[(out.data_ptr(), rows)] = 258
     else:
         _G8_COMPACT_WIDTH.pop((out.data_ptr(), rows), None)
