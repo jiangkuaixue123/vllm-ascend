@@ -105,7 +105,9 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         # Qwen4Exp expands text positions to three MRoPE axes. Prepare the
         # same positions passed to forward to avoid a replay-unsafe QSA gather.
         positions = model_inputs.get("positions", input_batch.positions)
-        self.qsa_prepared_input_adapter.prepare_positions(positions, input_batch.num_tokens_after_padding)
+        skip_qsa_pos = hint is not None and hint[1] > 8192 and not hint[4]
+        if not skip_qsa_pos:
+            self.qsa_prepared_input_adapter.prepare_positions(positions, input_batch.num_tokens_after_padding)
         if getattr(self, "_remote_ple_layers", ()):
             from vllm.models.qwen4_exp.common.ops.ple import ple_ngram_ids
 

@@ -131,6 +131,70 @@ _DEFER_TOTAL_BUDGET: int = 8192
 _DEFER_KEEP_HEAD: int = 256
 _DEFER_KEEP_TAIL: int = 2048
 _DEFER_PHRASE_BLOCK: int = 4
+_DEFER_STAGE2_AFTER_LAYER: int = 7
+_DEFER_STAGE2_BUDGET: int = 4096
+_DEFER_STAGE2_KEEP_HEAD: int = 256
+_DEFER_STAGE2_KEEP_TAIL: int = 2048
+_DEFER_DUMMY_OUT_CACHE: dict[tuple[int, int, torch.dtype, int], torch.Tensor] = {}
+
+
+def _get_defer_dummy_out(rows: int, hidden: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    key = (rows, hidden, dtype, device.index or 0)
+    cached = _DEFER_DUMMY_OUT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    t = torch.zeros((rows, hidden), dtype=dtype, device=device)
+    if len(_DEFER_DUMMY_OUT_CACHE) > 8:
+        _DEFER_DUMMY_OUT_CACHE.clear()
+    _DEFER_DUMMY_OUT_CACHE[key] = t
+    return t
+
+
+def _select_stage2_phrase_indices(
+    block_output: torch.Tensor,
+    target_budget: int,
+    keep_head: int,
+    keep_tail: int,
+    phrase_block: int,
+) -> torch.Tensor | None:
+    T = int(block_output.shape[0])
+    if T <= target_budget:
+        return None
+    head = min(keep_head, T // 4)
+    tail = min(keep_tail, T - head)
+    body_len = T - head - tail
+    body_budget = target_budget - head - tail
+    if body_len <= body_budget or body_budget < phrase_block * 8:
+        return None
+    num_blocks = body_len // phrase_block
+    k_blocks = max(1, min(num_blocks, body_budget // phrase_block))
+    if k_blocks >= num_blocks:
+        return None
+    device = block_output.device
+    usable_len = num_blocks * phrase_block
+    score = (
+        block_output[head : head + usable_len]
+        .float()
+        .abs()
+        .mean(dim=-1)
+        .view(num_blocks, phrase_block)
+        .mean(dim=-1)
+    )
+    top_blocks = torch.topk(score, k_blocks, largest=True, sorted=False).indices
+    top_blocks = torch.sort(top_blocks).values
+    offsets = torch.arange(phrase_block, device=device, dtype=torch.long)
+    body_idx = (head + top_blocks.unsqueeze(1) * phrase_block + offsets.unsqueeze(0)).reshape(-1)
+    parts: list[torch.Tensor] = []
+    if head > 0:
+        parts.append(torch.arange(0, head, device=device, dtype=torch.long))
+    parts.append(body_idx)
+    parts.append(torch.arange(T - tail, T, device=device, dtype=torch.long))
+    idx = torch.cat(parts, dim=0)
+    rem = int(idx.numel()) % 8
+    if rem > 0 and idx.numel() - rem >= 64:
+        cut = min(head, int(idx.numel()) - rem - 1)
+        idx = torch.cat((idx[:cut], idx[cut + rem :]), dim=0)
+    return idx
 
 
 def _get_valid_defer_hint(model: object, full_num_tokens: int) -> tuple[str, int, int, int, bool] | None:
@@ -410,10 +474,11 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
                                     entries = []
                                     stash_map[req_id] = entries
                                 entries.append((h_sel, bo_sel, inj_sel, pos_sel))
-                                return torch.zeros(
-                                    (full_num_tokens, self.config.hidden_size),
-                                    dtype=hidden_states.dtype,
-                                    device=hidden_states.device,
+                                return _get_defer_dummy_out(
+                                    full_num_tokens,
+                                    self.config.hidden_size,
+                                    hidden_states.dtype,
+                                    hidden_states.device,
                                 )
                             entries = stash_map.pop(req_id, [])
                             entries.append((h_sel, bo_sel, inj_sel, pos_sel))
@@ -447,6 +512,24 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
                                 fm["__qwen4_deferred_flush__"] = True
                                 fwd_meta_ref = fm
                                 deferred_flush_active = True
+                        elif (
+                            deferred_flush_active
+                            and layer_idx == _DEFER_STAGE2_AFTER_LAYER
+                            and block_output is not None
+                            and injection is not None
+                        ):
+                            keep_idx2 = _select_stage2_phrase_indices(
+                                block_output,
+                                _DEFER_STAGE2_BUDGET,
+                                _DEFER_STAGE2_KEEP_HEAD,
+                                _DEFER_STAGE2_KEEP_TAIL,
+                                _DEFER_PHRASE_BLOCK,
+                            )
+                            if keep_idx2 is not None:
+                                hidden_states = hidden_states.index_select(0, keep_idx2).contiguous()
+                                block_output = block_output.index_select(0, keep_idx2).contiguous()
+                                injection = injection.index_select(0, keep_idx2).contiguous()
+                                cur_positions = cur_positions.index_select(-1, keep_idx2).contiguous()
                     attn_hc = last_layer.attn_hyper_connection
                     if block_output is not None and injection is not None:
                         hidden_states, block_input, injection = attn_hc.combine_and_mix(
