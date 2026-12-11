@@ -286,6 +286,11 @@ class AscendTextGatedResidual(GatedResidual):
             use_nz = self._textgr_nz_down is not None and self._textgr_nz_up is not None
             if hidden_states.shape[0] >= 80:
                 streams = 4 if hidden_states.shape[0] > _HC_DECOMPOSED_MAX_ROWS and self.hc_count >= 4 else 2
+                inplace_res = (
+                    hidden_states.shape[0] > _HC_DECOMPOSED_MAX_ROWS
+                    and not torch.compiler.is_compiling()
+                    and not _in_aclgraph_capture_or_warmup()
+                )
                 combined, normalized = _hc_combine_final_norm_segmented(
                     hidden_states,
                     prev_block_output,
@@ -294,6 +299,7 @@ class AscendTextGatedResidual(GatedResidual):
                     self.config.rms_norm_eps,
                     self.hc_count,
                     streams_per_program=streams,
+                    inplace_residual=inplace_res,
                 )
             else:
                 combined, normalized = _hc_combine_final_norm(

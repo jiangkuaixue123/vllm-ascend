@@ -177,6 +177,43 @@ def _hc_down_silu_inject_kernel(
     )
 
 
+@triton.jit
+def _hc_down_silu_inject_2d_kernel(
+    down,
+    activated,
+    injection,
+    rows,
+    row_stride,
+    LOWRANK: tl.constexpr,
+    HC_COUNT: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    row = pid * BLOCK_R + tl.arange(0, BLOCK_R)
+    column = tl.arange(0, BLOCK_SIZE)
+    row_mask = row < rows
+    values = (
+        tl.load(
+            down + row[:, None] * row_stride + column[None, :],
+            mask=row_mask[:, None] & (column[None, :] < LOWRANK + HC_COUNT),
+            other=0.0,
+        ).to(tl.float32)
+        / HC_COUNT
+    )
+    sigmoid = tl.sigmoid(values)
+    tl.store(
+        activated + row[:, None] * LOWRANK + column[None, :],
+        values * sigmoid,
+        mask=row_mask[:, None] & (column[None, :] < LOWRANK),
+    )
+    tl.store(
+        injection + row[:, None] * HC_COUNT + (column[None, :] - LOWRANK),
+        2.0 * sigmoid,
+        mask=row_mask[:, None] & (column[None, :] >= LOWRANK) & (column[None, :] < LOWRANK + HC_COUNT),
+    )
+
+
 def _hc_down_silu_inject(down: torch.Tensor, lowrank: int, hc_count: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Activate both outputs of TextGR's merged down projection."""
     if down.device.type != "npu":
@@ -184,20 +221,36 @@ def _hc_down_silu_inject(down: torch.Tensor, lowrank: int, hc_count: int) -> tup
         return F.silu(values[:, :lowrank]).to(down.dtype), (2.0 * values[:, lowrank : lowrank + hc_count].sigmoid()).to(
             down.dtype
         )
-    activated = down.new_empty((down.shape[0], lowrank))
-    injection = down.new_empty((down.shape[0], hc_count))
-    if down.shape[0]:
-        _hc_down_silu_inject_kernel[(down.shape[0],)](
-            down,
-            activated,
-            injection,
-            down.stride(0),
-            down.stride(1),
-            lowrank,
-            hc_count,
-            triton.next_power_of_2(lowrank + hc_count),
-            num_warps=1,
-        )
+    rows = down.shape[0]
+    activated = down.new_empty((rows, lowrank))
+    injection = down.new_empty((rows, hc_count))
+    if rows:
+        block_size = triton.next_power_of_2(lowrank + hc_count)
+        if rows > 256 and down.stride(1) == 1 and block_size <= 512:
+            block_r = 32
+            _hc_down_silu_inject_2d_kernel[(triton.cdiv(rows, block_r),)](
+                down,
+                activated,
+                injection,
+                rows,
+                down.stride(0),
+                lowrank,
+                hc_count,
+                block_r,
+                block_size,
+            )
+        else:
+            _hc_down_silu_inject_kernel[(rows,)](
+                down,
+                activated,
+                injection,
+                down.stride(0),
+                down.stride(1),
+                lowrank,
+                hc_count,
+                block_size,
+                num_warps=1,
+            )
     return activated, injection
 
 
@@ -892,6 +945,63 @@ def _hc_combine_final_norm_segmented_kernel(
                 )
 
 
+@triton.jit
+def _hc_combine_final_norm_2d_kernel(
+    residual_ptr,
+    block_output_ptr,
+    injection_ptr,
+    weight_ptr,
+    combined_ptr,
+    normalized_ptr,
+    rows,
+    stride_residual_row,
+    stride_block_row,
+    stride_injection_row,
+    stride_combined_row,
+    stride_normalized_row,
+    GROUP_DIM: tl.constexpr,
+    HAS_INJECTION: tl.constexpr,
+    WEIGHT_SHARED: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    EPS: tl.constexpr,
+) -> None:
+    pid_r = tl.program_id(0)
+    stream = tl.program_id(1)
+    r = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
+    rmask = r < rows
+    cols = tl.arange(0, GROUP_DIM)
+    w_offsets = cols if WEIGHT_SHARED else stream * GROUP_DIM + cols
+    one_plus_w = 1.0 + tl.load(weight_ptr + w_offsets).to(tl.float32)
+    b = tl.load(
+        block_output_ptr + r[:, None] * stride_block_row + cols[None, :],
+        mask=rmask[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    if HAS_INJECTION:
+        scale = tl.load(injection_ptr + r * stride_injection_row + stream, mask=rmask, other=0.0).to(tl.float32)
+        b = b * scale[:, None]
+    stream_off = stream * GROUP_DIM
+    rv = tl.load(
+        residual_ptr + r[:, None] * stride_residual_row + stream_off + cols[None, :],
+        mask=rmask[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    merged = (rv + b).to(combined_ptr.dtype.element_ty)
+    tl.store(
+        combined_ptr + r[:, None] * stride_combined_row + stream_off + cols[None, :],
+        merged,
+        mask=rmask[:, None],
+    )
+    vf = merged.to(tl.float32)
+    inv_rms = tl.rsqrt(tl.sum(vf * vf, axis=1) / GROUP_DIM + EPS)
+    normalized = (vf * inv_rms[:, None]) * one_plus_w[None, :]
+    tl.store(
+        normalized_ptr + r[:, None] * stride_normalized_row + stream_off + cols[None, :],
+        normalized,
+        mask=rmask[:, None],
+    )
+
+
 def _hc_combine_norm_impl(
     residual: torch.Tensor,
     block_output: torch.Tensor,
@@ -902,6 +1012,7 @@ def _hc_combine_norm_impl(
     *,
     final_injection: bool,
     streams_per_program: int = 0,
+    inplace_residual: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     hc_count = int(hc_count)
     eps = float(eps)
@@ -921,9 +1032,40 @@ def _hc_combine_norm_impl(
     norm_weight_numel = int(norm_weight.numel())
     if norm_weight_numel not in (group_dim, residual_dim):
         raise ValueError(f"expected {group_dim} or {residual_dim} norm weights, got {norm_weight_numel}")
-    combined = residual.new_empty(residual.shape)
+    use_2d_fast = (
+        final_injection
+        and rows > 256
+        and group_dim == 2048
+        and hc_count <= 8
+        and residual.is_contiguous()
+        and block_output.is_contiguous()
+        and (injection is None or injection.is_contiguous())
+    )
+    combined = residual if (use_2d_fast and inplace_residual) else residual.new_empty(residual.shape)
     normalized = residual.new_empty(residual.shape)
-    if rows and group_dim and streams_per_program and hc_count <= 8 and group_dim <= 4096:
+    if use_2d_fast:
+        block_r = 4
+        _hc_combine_final_norm_2d_kernel[(triton.cdiv(rows, block_r), hc_count)](
+            residual,
+            block_output,
+            residual if injection is None else injection,
+            norm_weight,
+            combined,
+            normalized,
+            rows,
+            residual.stride(0),
+            block_output.stride(0),
+            0 if injection is None else injection.stride(0),
+            combined.stride(0),
+            normalized.stride(0),
+            GROUP_DIM=group_dim,
+            HAS_INJECTION=injection is not None,
+            WEIGHT_SHARED=norm_weight_numel == group_dim,
+            BLOCK_R=block_r,
+            EPS=eps,
+            enable_fp_fusion=False,
+        )
+    elif rows and group_dim and streams_per_program and hc_count <= 8 and group_dim <= 4096:
         full = 1 << (group_dim.bit_length() - 1)
         remainder = group_dim - full
         stream_blocks = triton.cdiv(hc_count, streams_per_program)
@@ -1010,6 +1152,7 @@ def _hc_combine_final_norm_segmented(
     hc_count: int,
     *,
     streams_per_program: int = 2,
+    inplace_residual: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Experimental final combine and norm with contiguous split feature tiles."""
     if streams_per_program not in (2, 4):
@@ -1023,6 +1166,7 @@ def _hc_combine_final_norm_segmented(
         hc_count,
         final_injection=True,
         streams_per_program=streams_per_program,
+        inplace_residual=inplace_residual,
     )
 
 
